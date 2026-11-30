@@ -21,10 +21,12 @@ See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals o
 
 ## Features
 
-- **Minimal & self-contained**: only 6 direct crate dependencies (`ureq` with `rustls`, `serde`, `serde_json`, `regex`, `rustyline`, `dotenvy`)—no OpenSSL system dependency and a ~3.8 MB release binary.
+- **Minimal & self-contained**: only 7 direct crate dependencies (`ureq` with `rustls` + `socks-proxy`, `serde`, `serde_json`, `regex`, `rustyline`, `dotenvy`, `ctrlc`)—no OpenSSL system dependency.
 - **Multi-provider streaming**: speaks OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo Token Plan over SSE, with automatic non-streaming JSON fallback.
+- **Project conventions loading**: automatically discovers `AGENTS.md`, `CLAUDE.md`, and `.rpi/instructions.md` from `~/.rpi/` and the repository root down to `cwd` (with per-file/total caps and `--no-conventions` opt-out).
+- **Context governance**: ASCII + CJK-aware token budgeting, automatic Tier-1 pruning of stale tool outputs and Tier-2 conversation compaction before overflowing the model's context window, plus manual `/context` and `/compact`.
 - **Built-in coding tools**: `read`, `write`, `edit`, `ls`, `grep`, `find`, and `bash`, with argument validation and panic containment.
-- **Resumable transcripts**: every message and tool call/result is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be resumed with `--resume`.
+- **Resumable transcripts**: every message, tool call/result, and compaction checkpoint is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be resumed with `--resume`.
 - **Interactive & scriptable**: rich streaming REPL (`StreamUi`) or pipe-friendly one-shot mode (`PlainUi` writing assistant output to stdout and diagnostics to stderr).
 
 ## Installation
@@ -130,12 +132,31 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 | `RPI_TEMPERATURE` | Sampling temperature in `0.0..=2.0` (default `0.2`) |
 | `RPI_MAX_STEPS` | Max provider round-trips per turn, clamped `1..=512` (default `32`) |
 | `RPI_TIMEOUT_SECS` | HTTP response/read timeout in seconds, clamped `1..=3600` (default `300`) |
+| `RPI_CONTEXT_WINDOW` | Override model context window in tokens (default inferred from provider/model; min `4096`) |
+| `RPI_AUTO_COMPACT` | `true`/`false` (default `true`); automatically prune/compact old turns near the context limit |
+| `RPI_LOAD_CONVENTIONS` | `true`/`false` (default `true`); load `AGENTS.md`, `CLAUDE.md`, and `.rpi/instructions.md` |
 | `RPI_ALLOW_SHELL` | `true`/`false` (default `true`); set `false` to drop the `bash` tool |
-| `RPI_PROXY` | Proxy URL; empty (`RPI_PROXY=`), `none`, or `off` disables environment proxies |
+| `RPI_PROXY` | Proxy URL (HTTP/HTTPS/SOCKS); empty (`RPI_PROXY=`), `none`, or `off` disables environment proxies |
 | `RPI_CONFIG` | Alternate JSON config file path (overrides `~/.rpi/config.json`) |
 | `NO_COLOR` | Disable ANSI colors when set |
 
 Fallback key lookup when `RPI_API_KEY` and `config.json` `api_key` are unset: `OPENAI_API_KEY` (`openai`), `ANTHROPIC_API_KEY` (`anthropic`), `XIAOMI_TOKEN_PLAN_CN_API_KEY` then `MIMO_API_KEY` (`mimo`).
+
+### Project Conventions
+
+When `load_conventions` is enabled (the default), `rpi` discovers non-empty text files from outermost to innermost scope so project-local rules override broader ones:
+
+1. `~/.rpi/AGENTS.md`, `~/.rpi/CLAUDE.md`
+2. Repository ancestor directories from the nearest `.git` root down to `cwd` (if not inside a git repo, only `cwd` is scanned): `AGENTS.md`, `CLAUDE.md`, `.rpi/instructions.md`
+
+Each file is capped at `32 KiB` and the combined section at `64 KiB`. Pass `--no-conventions` or set `RPI_LOAD_CONVENTIONS=false` to disable.
+
+### Context Governance
+
+`rpi` tracks system/conventions, tool schema, and conversation tokens (using both ASCII/CJK estimates and provider-reported `input_tokens`) against the model's context window (`1M` for MiMo / GPT-4.1 / Gemini, `200K` for Claude / o-series / GPT-5, `128K` default, or `RPI_CONTEXT_WINDOW`). Before overflowing:
+
+1. **Tier-1 pruning**: oversized historical `ToolResult` payloads outside the most recent 6 messages are replaced with compact previews while keeping `tool_use_id` intact.
+2. **Tier-2 compaction**: if still above threshold, earlier turns are condensed at a safe plain-user boundary via an LLM summary (with a deterministic local fallback if summarization fails) and persisted as a `"compaction"` checkpoint in the session JSONL.
 
 ## Usage
 
@@ -145,6 +166,7 @@ rpi -p "summarise src/lib.rs"           # one-shot mode, answer on stdout
 rpi -r                                  # resume the latest session for this directory
 rpi -m claude-sonnet-4-5 --provider anthropic
 rpi --model=gpt-4o-mini --env-file=~/.config/rpi/work.env
+rpi --no-conventions -p "list exported types"
 rpi --no-color -p "list exported types"
 rpi -- --flag-like-prompt-text
 ```
@@ -159,8 +181,11 @@ All value flags (`-m`/`--model`, `--provider`, `--env-file`) accept both `--flag
 | `/model [name]` | Show or switch the active model for this session |
 | `/tools` | List enabled tools |
 | `/session` | Show the current session file path and message count |
-| `/usage` (`/tokens`) | Show cumulative token usage and estimated context size |
-| `/system` | Print the active system prompt |
+| `/usage` (`/tokens`) | Show cumulative token usage and context utilization |
+| `/context` | Detailed context window budget breakdown |
+| `/compact [focus]` | Summarize earlier turns now and write a compaction checkpoint |
+| `/conventions [reload]` | List loaded project convention files or re-scan from disk |
+| `/system` | Print the active system prompt (including conventions) |
 | `/config` | Show effective configuration (with API key masked) and config path |
 | `/clear` | Reset conversation state and start a new session file |
 | `/exit` (`/quit`, `/q`) | Exit `rpi` |
@@ -210,14 +235,16 @@ ToolRegistry (read/write/edit/ls/grep/find/bash) ───┘          │
                                                                └──▶ Session (append-only JSONL)
 ```
 
-- [`src/agent.rs`](src/agent.rs) — synchronous tool-calling loop (`max_steps` cap, token accumulation, rollback helper).
+- [`src/agent.rs`](src/agent.rs) — synchronous tool-calling loop (`max_steps` cap, token accounting, auto-governance, rollback).
+- [`src/conventions.rs`](src/conventions.rs) — project instruction discovery (`AGENTS.md`, `CLAUDE.md`, `.rpi/instructions.md`).
+- [`src/context.rs`](src/context.rs) — model context windows, ASCII/CJK token estimation, Tier-1 tool-result pruning, Tier-2 safe split & compaction.
 - [`src/provider/`](src/provider/mod.rs) — wire adapters for OpenAI (`openai.rs`) and Anthropic (`anthropic.rs`), plus a shared WHATWG-compliant SSE parser (`sse.rs`).
 - [`src/tools/`](src/tools/mod.rs) — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem, search, and shell tools.
-- [`src/session.rs`](src/session.rs) — append-only JSONL storage under `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` (malformed lines are skipped on load).
+- [`src/session.rs`](src/session.rs) — append-only JSONL storage under `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` with compaction checkpoints (malformed lines are skipped on load).
 - [`src/ui.rs`](src/ui.rs) & [`src/interactive.rs`](src/interactive.rs) — `Ui` trait (`StreamUi` / `PlainUi`) and `rustyline`-backed REPL.
 
-Deliberately out of scope for now: context compaction, image/multimodal inputs,
-MCP servers, subagents, and multi-provider failover.
+Deliberately out of scope for now: image/multimodal inputs, MCP servers,
+subagents, and multi-provider failover.
 
 Cancellation boundary: `Ctrl+C` aborts an in-flight model request, but a tool
 that is already running (for example a long `bash` command) finishes first —
@@ -226,7 +253,7 @@ the interrupt is observed before the next provider call.
 ## Development
 
 ```bash
-cargo test                                # 98 unit + loopback HTTP end-to-end tests
+cargo test                                # unit + loopback HTTP end-to-end tests
 cargo clippy --all-targets -- -D warnings # lint with warnings denied
 cargo fmt --check                         # formatting check
 cargo build && ./scripts/smoke.sh         # drive the real binary against scripts/mock_server.py

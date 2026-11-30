@@ -20,6 +20,7 @@ struct Cli {
     print: bool,
     resume: bool,
     no_color: bool,
+    no_conventions: bool,
     help: bool,
     version: bool,
     model: Option<String>,
@@ -71,6 +72,9 @@ fn run() -> Result<()> {
 
     let cwd = std::env::current_dir()?;
     let mut config = Config::load_with_cli(cli.provider.as_deref(), cli.model.as_deref())?;
+    if cli.no_conventions {
+        config.load_conventions = false;
+    }
     config.validate()?;
 
     if config.api_key.is_none() {
@@ -146,7 +150,11 @@ fn run() -> Result<()> {
         Some(session) => session,
         None => Session::create(&cwd, &config.model)?,
     };
-    session.append_all(&agent.messages()[snapshot..])?;
+    if report.compacted {
+        session.append_compaction(agent.messages())?;
+    } else {
+        session.append_all(&agent.messages()[snapshot..])?;
+    }
     if report.text.trim().is_empty() {
         plain_ui.on_notice("(model returned no text)");
     }
@@ -170,6 +178,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
             "-p" | "--print" => cli.print = true,
             "--resume" | "-r" => cli.resume = true,
             "--no-color" => cli.no_color = true,
+            "--no-conventions" => cli.no_conventions = true,
             "-m" | "--model" => cli.model = Some(next_value(&mut args, &arg)?),
             "--provider" => cli.provider = Some(next_value(&mut args, &arg)?),
             "--env-file" => cli.env_file = Some(next_value(&mut args, &arg)?),
@@ -229,24 +238,28 @@ OPTIONS:
     -m, --model <MODEL>        model id (overrides config/env)
         --provider <NAME>      openai | anthropic | mimo
         --env-file <PATH>      load variables from this file instead of ./.env
+        --no-conventions       skip loading AGENTS.md / CLAUDE.md / .rpi/instructions.md
         --no-color             disable ANSI colours
     -h, --help                 show this help
     -V, --version              print the version
 
 CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
-    RPI_PROVIDER      openai | anthropic | mimo
-                      (mimo = Xiaomi MiMo Token Plan, China cluster)
-    RPI_MODEL         model id
-    RPI_BASE_URL      API root including the version, e.g. http://localhost:11434/v1
-    RPI_API_KEY       key for the configured provider
-    RPI_MAX_TOKENS    default 8192
-    RPI_TEMPERATURE   default 0.2
-    RPI_MAX_STEPS     provider round-trips per turn, default 32
-    RPI_TIMEOUT_SECS  HTTP read timeout, default 300
-    RPI_ALLOW_SHELL   true/false, default true
-    RPI_PROXY         proxy URL; empty or 'none' disables environment proxies
-    RPI_SYSTEM_PROMPT override the built-in system prompt
-    RPI_CONFIG        alternate config file path
+    RPI_PROVIDER          openai | anthropic | mimo
+                          (mimo = Xiaomi MiMo Token Plan, China cluster)
+    RPI_MODEL             model id
+    RPI_BASE_URL          API root including the version, e.g. http://localhost:11434/v1
+    RPI_API_KEY           key for the configured provider
+    RPI_MAX_TOKENS        default 8192
+    RPI_TEMPERATURE       default 0.2
+    RPI_MAX_STEPS         provider round-trips per turn, default 32
+    RPI_TIMEOUT_SECS      HTTP read timeout, default 300
+    RPI_CONTEXT_WINDOW    override model context window size (tokens)
+    RPI_AUTO_COMPACT      true/false, default true
+    RPI_LOAD_CONVENTIONS  true/false, default true
+    RPI_ALLOW_SHELL       true/false, default true
+    RPI_PROXY             proxy URL; empty or 'none' disables environment proxies
+    RPI_SYSTEM_PROMPT     override the built-in system prompt
+    RPI_CONFIG            alternate config file path
 
     Fallback keys: OPENAI_API_KEY (openai), ANTHROPIC_API_KEY (anthropic),
     XIAOMI_TOKEN_PLAN_CN_API_KEY or MIMO_API_KEY (mimo).
@@ -269,8 +282,8 @@ EXAMPLES:
 
 SESSIONS:
     Transcripts are appended to ~/.rpi/sessions/<cwd-slug>/<timestamp>.jsonl.
-    Inside the REPL: /help, /model, /tools, /session, /usage, /system, /config,
-    /clear, /exit.
+    Inside the REPL: /help, /model, /tools, /session, /usage, /context,
+    /compact, /conventions, /system, /config, /clear, /exit.
 ";
 
 #[cfg(test)]
@@ -336,5 +349,13 @@ mod tests {
 
         let missing_eq = parse(&["--provider="]).unwrap_err().to_string();
         assert!(missing_eq.contains("requires a value"), "{missing_eq}");
+    }
+
+    #[test]
+    fn parses_no_conventions_flag() {
+        let cli = parse(&["--no-conventions", "-p", "hi"]).unwrap();
+        assert!(cli.no_conventions);
+        assert!(cli.print);
+        assert_eq!(cli.prompt, vec!["hi"]);
     }
 }

@@ -47,6 +47,12 @@ pub struct Config {
     /// Proxy URL. `None` uses the environment (`HTTP(S)_PROXY`), an empty
     /// string or "none" disables proxying entirely.
     pub proxy: Option<String>,
+    /// Override the model's context window size (tokens). `None` infers from provider/model.
+    pub context_window: Option<u64>,
+    /// Automatically prune/compact older turns before overflowing the context window.
+    pub auto_compact: bool,
+    /// Load project convention files (`AGENTS.md`, `CLAUDE.md`, `.rpi/instructions.md`).
+    pub load_conventions: bool,
 }
 
 impl Default for Config {
@@ -64,6 +70,9 @@ impl Default for Config {
             timeout_secs: 300,
             allow_shell: true,
             proxy: None,
+            context_window: None,
+            auto_compact: true,
+            load_conventions: true,
         }
     }
 }
@@ -81,6 +90,9 @@ struct PartialConfig {
     timeout_secs: Option<u64>,
     allow_shell: Option<bool>,
     proxy: Option<String>,
+    context_window: Option<u64>,
+    auto_compact: Option<bool>,
+    load_conventions: Option<bool>,
 }
 
 impl Config {
@@ -153,6 +165,15 @@ impl Config {
         if let Some(v) = parsed.proxy {
             self.proxy = Some(v);
         }
+        if let Some(v) = parsed.context_window {
+            self.context_window = Some(v);
+        }
+        if let Some(v) = parsed.auto_compact {
+            self.auto_compact = v;
+        }
+        if let Some(v) = parsed.load_conventions {
+            self.load_conventions = v;
+        }
         Ok(())
     }
 
@@ -199,10 +220,16 @@ impl Config {
             self.proxy = Some(v.trim().to_string());
         }
         if let Some(v) = nonempty("RPI_ALLOW_SHELL") {
-            self.allow_shell = matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            );
+            self.allow_shell = parse_bool(&v);
+        }
+        if let Some(v) = nonempty("RPI_CONTEXT_WINDOW") {
+            self.context_window = Some(parse_env("RPI_CONTEXT_WINDOW", &v)?);
+        }
+        if let Some(v) = nonempty("RPI_AUTO_COMPACT") {
+            self.auto_compact = parse_bool(&v);
+        }
+        if let Some(v) = nonempty("RPI_LOAD_CONVENTIONS") {
+            self.load_conventions = parse_bool(&v);
         }
         Ok(())
     }
@@ -271,7 +298,20 @@ impl Config {
         }
         self.max_steps = self.max_steps.clamp(1, 512);
         self.timeout_secs = self.timeout_secs.clamp(1, 3600);
+        if let Some(window) = self.context_window
+            && window < 4096
+        {
+            return Err(Error::Config(
+                "context_window must be at least 4096 tokens".into(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Context window size (tokens) for the active provider and model.
+    pub fn effective_context_window(&self) -> u64 {
+        self.context_window
+            .unwrap_or_else(|| crate::context::default_context_window(&self.provider, &self.model))
     }
 
     /// System prompt sent on every request.
@@ -279,6 +319,23 @@ impl Config {
         self.system_prompt
             .clone()
             .unwrap_or_else(|| default_system_prompt(cwd))
+    }
+
+    /// System prompt combined with discovered project conventions, when enabled.
+    pub fn effective_system_prompt_with_conventions(
+        &self,
+        cwd: &Path,
+    ) -> (String, Vec<crate::conventions::ConventionFile>) {
+        let base = self.effective_system_prompt(cwd);
+        if !self.load_conventions {
+            return (base, Vec::new());
+        }
+        let loaded = crate::conventions::load(cwd);
+        if loaded.prompt_section.is_empty() {
+            (base, Vec::new())
+        } else {
+            (format!("{base}\n\n{}", loaded.prompt_section), loaded.files)
+        }
     }
 
     /// Whether proxying is disabled (empty or "none"/"off").
@@ -407,6 +464,13 @@ fn parse_env<T: std::str::FromStr>(key: &str, value: &str) -> Result<T> {
     value
         .parse::<T>()
         .map_err(|_| Error::Config(format!("{key} has invalid value '{value}'")))
+}
+
+fn parse_bool(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 #[cfg(test)]
@@ -621,5 +685,27 @@ mod tests {
         assert_eq!(config.model, "claude-x");
         assert_eq!(config.max_tokens, 4096);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn context_and_convention_env_vars_are_parsed_and_validated() {
+        let mut config = Config::default();
+        config
+            .apply_env_with(|key| match key {
+                "RPI_CONTEXT_WINDOW" => Some("65536".to_string()),
+                "RPI_AUTO_COMPACT" => Some("false".to_string()),
+                "RPI_LOAD_CONVENTIONS" => Some("0".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(config.context_window, Some(65536));
+        assert_eq!(config.effective_context_window(), 65536);
+        assert!(!config.auto_compact);
+        assert!(!config.load_conventions);
+        config.validate().unwrap();
+
+        config.context_window = Some(1024);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("4096"), "{err}");
     }
 }

@@ -138,6 +138,16 @@ grep -q "loaded env from" "$tmp/stderr5.txt" || { echo "FAIL: --env-file notice 
 check_last_request 'payload["model"] == "alt-env-model" and headers["authorization"] == "Bearer alt-env-key"'
 echo "ok"
 
+echo "== project conventions loading + --no-conventions =="
+cat > "$tmp/work/AGENTS.md" <<'EOF'
+Always keep edits minimal and verify with tests.
+EOF
+run -p "read hello.txt" >/dev/null 2>/dev/null
+check_last_request 'any(m.get("role") == "system" and "Always keep edits minimal" in m.get("content", "") for m in payload["messages"])'
+run --no-conventions -p "read hello.txt" >/dev/null 2>/dev/null
+check_last_request 'all("Always keep edits minimal" not in m.get("content", "") for m in payload["messages"] if m.get("role") == "system")'
+echo "ok"
+
 if [[ "${SKIP_CTRLC_PROBE:-0}" != "1" ]]; then
   echo "== Ctrl+C semantics (pty) =="
   python3 scripts/ctrlc_probe.py --bin "$bin" --delay 3

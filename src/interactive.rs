@@ -121,6 +121,17 @@ fn banner(agent: &Agent, session: &Session, ui: &mut StreamUi, config: &Config, 
         "{}",
         style.dim(&format!("session {}", session.path.display()))
     );
+    if !agent.conventions().is_empty() {
+        let items: Vec<String> = agent
+            .conventions()
+            .iter()
+            .map(|file| format!("{} ({})", file.label, format_bytes(file.bytes)))
+            .collect();
+        println!(
+            "{}",
+            style.dim(&format!("conventions {}", items.join(", ")))
+        );
+    }
     if persisted > 0 {
         ui.on_notice(&format!(
             "resumed {persisted} messages from the previous session"
@@ -140,12 +151,19 @@ fn run_prompt(
 ) {
     match agent.run_turn(text, ui) {
         Ok(report) => {
-            for message in &agent.messages()[*persisted..] {
-                if let Err(e) = session.append(message) {
-                    ui.on_notice(&format!("warning: session not saved: {e}"));
-                    break;
+            if report.compacted {
+                match session.append_compaction(agent.messages()) {
+                    Ok(()) => *persisted = agent.messages().len(),
+                    Err(e) => ui.on_notice(&format!("warning: session not saved: {e}")),
                 }
-                *persisted += 1;
+            } else {
+                for message in &agent.messages()[*persisted..] {
+                    if let Err(e) = session.append(message) {
+                        ui.on_notice(&format!("warning: session not saved: {e}"));
+                        break;
+                    }
+                    *persisted += 1;
+                }
             }
             ui.on_notice(&format!(
                 "· {} step{}, {} tool call{}, {} tokens, {}",
@@ -160,6 +178,14 @@ fn run_prompt(
         // The agent already rolled the transcript back for this turn.
         Err(Error::Cancelled) => ui.on_notice("interrupted; nothing was sent to the model"),
         Err(e) => ui.on_notice(&format!("error: {e}")),
+    }
+}
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
     }
 }
 
@@ -212,6 +238,7 @@ fn command(
         }
         "/usage" | "/tokens" => {
             let usage = agent.usage();
+            let stats = agent.context_stats();
             ui.on_notice(&format!(
                 "tokens: {} in / {} out ({} total)",
                 usage.input_tokens,
@@ -219,10 +246,92 @@ fn command(
                 usage.total()
             ));
             ui.on_notice(&format!(
-                "context: ~{} tokens in {} messages",
-                agent.estimated_tokens(),
-                agent.messages().len()
+                "context: ~{} / {} tokens ({:.1}%) in {} messages",
+                stats.effective_tokens(),
+                stats.context_window,
+                stats.utilization_pct(),
+                stats.message_count
             ));
+        }
+        "/context" => {
+            let stats = agent.context_stats();
+            let threshold =
+                crate::context::auto_compact_threshold(stats.context_window, config.max_tokens);
+            ui.on_notice(&format!(
+                "window: {} tokens (auto-compact {} at ~{})",
+                stats.context_window,
+                if stats.auto_compact { "on" } else { "off" },
+                threshold
+            ));
+            ui.on_notice(&format!(
+                "budget: ~{} used ({:.1}%) — system/conventions ~{}, tools ~{}, messages ~{} ({} msgs)",
+                stats.effective_tokens(),
+                stats.utilization_pct(),
+                stats.system_tokens,
+                stats.tools_tokens,
+                stats.messages_tokens,
+                stats.message_count
+            ));
+            if let Some(reported) = stats.last_reported_input_tokens {
+                ui.on_notice(&format!("last provider input: {reported} tokens"));
+            }
+            ui.on_notice(&format!(
+                "conventions: {} file(s) loaded",
+                agent.conventions().len()
+            ));
+        }
+        "/compact" => {
+            let focus = (!arg.is_empty()).then_some(arg);
+            match agent.compact(focus, ui) {
+                Ok(Some(report)) => {
+                    match session.append_compaction(agent.messages()) {
+                        Ok(()) => *persisted = agent.messages().len(),
+                        Err(e) => ui.on_notice(&format!("warning: session not saved: {e}")),
+                    }
+                    let kind = if report.used_llm_summary {
+                        "summarized"
+                    } else {
+                        "pruned old tool outputs"
+                    };
+                    ui.on_notice(&format!(
+                        "compacted ({kind}): {} -> {} messages (~{} -> ~{} tokens)",
+                        report.before_messages,
+                        report.after_messages,
+                        report.before_tokens,
+                        report.after_tokens
+                    ));
+                }
+                Ok(None) => {
+                    ui.on_notice("nothing to compact yet (conversation is already short)");
+                }
+                Err(Error::Cancelled) => ui.on_notice("compaction interrupted"),
+                Err(e) => ui.on_notice(&format!("compaction failed: {e}")),
+            }
+        }
+        "/conventions" => {
+            if arg == "reload" {
+                let files = agent.reload_conventions(config, &session.cwd);
+                if files.is_empty() {
+                    ui.on_notice("conventions reloaded: none found");
+                } else {
+                    let labels: Vec<String> = files
+                        .iter()
+                        .map(|f| format!("{} ({})", f.label, format_bytes(f.bytes)))
+                        .collect();
+                    ui.on_notice(&format!("conventions reloaded: {}", labels.join(", ")));
+                }
+            } else if agent.conventions().is_empty() {
+                ui.on_notice("no project conventions loaded");
+            } else {
+                for file in agent.conventions() {
+                    let note = if file.truncated { " [truncated]" } else { "" };
+                    ui.on_notice(&format!(
+                        "  {} ({}){note}",
+                        file.label,
+                        format_bytes(file.bytes)
+                    ));
+                }
+            }
         }
         "/system" => {
             ui.on_notice(agent.system_prompt());
@@ -249,7 +358,10 @@ commands:
   /model [name]      show or switch the model for this session
   /tools             list available tools
   /session           show the session file and message count
-  /usage             token usage and transcript size
+  /usage             token usage and context utilization
+  /context           detailed context window breakdown
+  /compact [focus]   summarize earlier turns to free context space
+  /conventions       list loaded project conventions (`/conventions reload` to refresh)
   /system            print the system prompt
   /config            show effective configuration
   /clear             start a fresh conversation and session file
@@ -432,5 +544,106 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn context_conventions_and_compact_commands_work() {
+        let ws = temp_workspace("interactive-ctx");
+        let sessions_dir = ws.path().join("sessions");
+        std::fs::write(ws.path().join("AGENTS.md"), "always run cargo test").unwrap();
+
+        let config = Config {
+            model: "test-model".into(),
+            ..Config::default()
+        };
+        let settings = AgentSettings::from_config(&config, ws.path());
+        let mut agent = Agent::new(
+            std::sync::Arc::new(DummyProvider),
+            ToolRegistry::builtin(false),
+            settings,
+            ToolContext::new(ws.path(), false),
+        );
+        agent.set_messages(vec![
+            Message::user("first turn"),
+            Message::assistant(vec![ContentBlock::text("first reply")]),
+            Message::user("second turn"),
+            Message::assistant(vec![ContentBlock::text("second reply")]),
+        ]);
+        let mut session = Session::create_in(&sessions_dir, ws.path(), &config.model).unwrap();
+        let mut persisted = 4usize;
+        let mut ui = RecordingUi::default();
+
+        assert!(
+            command(
+                "/conventions",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(
+            ui.notices.iter().any(|n| n.contains("AGENTS.md")),
+            "{:?}",
+            ui.notices
+        );
+
+        std::fs::write(ws.path().join("CLAUDE.md"), "prefer small functions").unwrap();
+        assert!(
+            command(
+                "/conventions reload",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(
+            ui.notices.last().unwrap().contains("CLAUDE.md"),
+            "{:?}",
+            ui.notices
+        );
+        assert!(agent.system_prompt().contains("prefer small functions"));
+
+        assert!(
+            command(
+                "/context",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(
+            ui.notices.iter().any(|n| n.contains("window:")),
+            "{:?}",
+            ui.notices
+        );
+
+        assert!(
+            command(
+                "/compact",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(
+            ui.notices.last().unwrap().contains("compacted"),
+            "{:?}",
+            ui.notices
+        );
+        assert_eq!(persisted, agent.messages().len());
+        let reloaded = session.messages().unwrap();
+        assert_eq!(reloaded.len(), agent.messages().len());
     }
 }

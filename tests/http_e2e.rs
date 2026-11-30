@@ -230,6 +230,9 @@ fn run_turn(flavor: Flavor, provider_id: &str) -> (Vec<Recorded>, String, usize)
         max_tokens: config.max_tokens,
         temperature: config.temperature,
         max_steps: config.max_steps,
+        context_window: config.effective_context_window(),
+        auto_compact: config.auto_compact,
+        conventions: Vec::new(),
     };
     let ctx = ToolContext::new(&workspace.root, false);
     let agent_provider: Arc<dyn Provider> = agent_provider.into();
@@ -379,6 +382,9 @@ fn http_error_bodies_surface_to_the_user() {
             max_tokens: 64,
             temperature: 0.0,
             max_steps: 2,
+            context_window: config.effective_context_window(),
+            auto_compact: false,
+            conventions: Vec::new(),
         },
         ToolContext::new(std::env::temp_dir(), false),
     );

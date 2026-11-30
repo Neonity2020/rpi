@@ -45,6 +45,14 @@ struct Record {
     message: Message,
 }
 
+#[derive(Debug, Serialize)]
+struct CompactionRecord<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    ts: u64,
+    messages: &'a [Message],
+}
+
 /// Handle to one on-disk transcript.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -101,6 +109,22 @@ impl Session {
             message: message.clone(),
         };
         let line = serde_json::to_string(&record)?;
+        self.append_line(&line)
+    }
+
+    /// Append a compacted transcript snapshot; subsequent reloads start from this
+    /// checkpoint while leaving earlier JSONL lines intact on disk.
+    pub fn append_compaction(&self, messages: &[Message]) -> Result<()> {
+        let record = CompactionRecord {
+            kind: "compaction",
+            ts: now_millis(),
+            messages,
+        };
+        let line = serde_json::to_string(&record)?;
+        self.append_line(&line)
+    }
+
+    fn append_line(&self, line: &str) -> Result<()> {
         let mut file = OpenOptions::new()
             .append(true)
             .create(true)
@@ -188,13 +212,22 @@ pub fn parse_messages(text: &str) -> Vec<Message> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if value.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        if let Some(message) = value.get("message") {
-            if let Ok(message) = serde_json::from_value::<Message>(message.clone()) {
-                out.push(message);
+        match value.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                if let Some(message) = value.get("message")
+                    && let Ok(message) = serde_json::from_value::<Message>(message.clone())
+                {
+                    out.push(message);
+                }
             }
+            Some("compaction") => {
+                if let Some(snapshot) = value.get("messages")
+                    && let Ok(messages) = serde_json::from_value::<Vec<Message>>(snapshot.clone())
+                {
+                    out = messages;
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -339,6 +372,34 @@ mod tests {
             .expect("latest");
         assert_eq!(latest.id, "1000-2");
         assert_eq!(messages[0].text(), "third");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compaction_checkpoint_replaces_prior_messages_on_reload() {
+        let dir = std::env::temp_dir().join(format!("rpi-session-cmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let session = Session::create_in(&dir, &dir, "test-model").unwrap();
+        session.append(&Message::user("old 1")).unwrap();
+        session
+            .append(&Message::assistant(vec![ContentBlock::text("old reply")]))
+            .unwrap();
+        session
+            .append_compaction(&[
+                Message::user("summary"),
+                Message::assistant(vec![ContentBlock::text("acknowledged")]),
+            ])
+            .unwrap();
+        session.append(&Message::user("new turn")).unwrap();
+
+        let loaded = session.messages().unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].text(), "summary");
+        assert_eq!(loaded[1].text(), "acknowledged");
+        assert_eq!(loaded[2].text(), "new turn");
 
         fs::remove_dir_all(&dir).ok();
     }

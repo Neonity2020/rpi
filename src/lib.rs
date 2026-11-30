@@ -4,6 +4,8 @@
 //! - [`model`]: provider-neutral messages and content blocks;
 //! - [`provider`]: one streaming HTTP call per provider turn;
 //! - [`tools`]: filesystem/shell capabilities the model can invoke;
+//! - [`conventions`]: project instruction discovery (`AGENTS.md`, `CLAUDE.md`, etc.);
+//! - [`context`]: token accounting, tool-result pruning, and compaction;
 //! - [`agent`]: the provider ↔ tool loop;
 //! - [`session`]: append-only JSONL transcripts;
 //! - [`ui`] / [`interactive`]: presentation and the REPL.
@@ -12,6 +14,8 @@
 
 pub mod agent;
 pub mod config;
+pub mod context;
+pub mod conventions;
 pub mod error;
 pub mod interactive;
 pub mod model;
@@ -20,8 +24,10 @@ pub mod session;
 pub mod tools;
 pub mod ui;
 
-pub use agent::{Agent, AgentSettings, TurnReport};
+pub use agent::{Agent, AgentSettings, CompactionReport, TurnReport};
 pub use config::Config;
+pub use context::ContextStats;
+pub use conventions::ConventionFile;
 pub use error::{Error, Result};
 pub use model::{ContentBlock, Message, Role, Usage};
 pub use provider::{ChatRequest, Provider, StreamEvent, StreamOutcome, ToolSpec};

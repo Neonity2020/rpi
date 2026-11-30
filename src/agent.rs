@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::config::Config;
+use crate::context::{self, ContextStats};
+use crate::conventions::ConventionFile;
 use crate::error::{Error, Result};
 use crate::model::{ContentBlock, Message, Usage};
 use crate::provider::{ChatRequest, Provider, StreamEvent, StreamOutcome, ToolSpec};
@@ -26,18 +28,36 @@ pub struct AgentSettings {
     pub max_tokens: u32,
     pub temperature: f64,
     pub max_steps: usize,
+    pub context_window: u64,
+    pub auto_compact: bool,
+    pub conventions: Vec<ConventionFile>,
 }
 
 impl AgentSettings {
     pub fn from_config(config: &Config, cwd: &std::path::Path) -> Self {
+        let (system, conventions) = config.effective_system_prompt_with_conventions(cwd);
         AgentSettings {
             model: config.model.clone(),
-            system: config.effective_system_prompt(cwd),
+            system,
             max_tokens: config.max_tokens,
             temperature: config.temperature,
             max_steps: config.max_steps,
+            context_window: config.effective_context_window(),
+            auto_compact: config.auto_compact,
+            conventions,
         }
     }
+}
+
+/// Summary of one context-compaction pass.
+#[derive(Clone, Debug)]
+pub struct CompactionReport {
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub pruned_tool_results: usize,
+    pub used_llm_summary: bool,
 }
 
 /// Summary of one completed turn.
@@ -53,6 +73,8 @@ pub struct TurnReport {
     pub usage: Usage,
     /// Wall-clock duration.
     pub elapsed: Duration,
+    /// True when automatic context pruning or compaction rewrote pre-turn messages.
+    pub compacted: bool,
 }
 
 /// Coordinator between provider, tools and transcript.
@@ -63,6 +85,7 @@ pub struct Agent {
     ctx: ToolContext,
     messages: Vec<Message>,
     usage: Usage,
+    last_input_tokens: Option<u64>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -80,6 +103,7 @@ impl Agent {
             ctx,
             messages: Vec::new(),
             usage: Usage::default(),
+            last_input_tokens: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -133,12 +157,14 @@ impl Agent {
     /// Rehydrate a previously persisted transcript (resume).
     pub fn set_messages(&mut self, messages: Vec<Message>) {
         self.messages = messages;
+        self.last_input_tokens = None;
     }
 
     /// Drop everything after `len` messages (rollback after a failed turn).
     pub fn truncate_messages(&mut self, len: usize) {
         if len < self.messages.len() {
             self.messages.truncate(len);
+            self.last_input_tokens = None;
         }
     }
 
@@ -146,29 +172,97 @@ impl Agent {
     pub fn clear(&mut self) {
         self.messages.clear();
         self.usage = Usage::default();
+        self.last_input_tokens = None;
     }
 
-    /// Approximate size of the transcript in tokens (~4 bytes per token).
+    /// Approximate size of the transcript in tokens (ASCII + CJK aware).
     pub fn estimated_tokens(&self) -> u64 {
-        let bytes: usize = self
-            .messages
+        self.messages
             .iter()
-            .map(|message| {
-                message
-                    .blocks
-                    .iter()
-                    .map(|block| match block {
-                        ContentBlock::Text { text } => text.len(),
-                        ContentBlock::Thinking { text } => text.len(),
-                        ContentBlock::ToolUse { name, input, .. } => {
-                            name.len() + input.to_string().len()
-                        }
-                        ContentBlock::ToolResult { content, .. } => content.len(),
-                    })
-                    .sum::<usize>()
-            })
-            .sum();
-        (bytes / 4) as u64
+            .map(context::estimate_message_tokens)
+            .sum()
+    }
+
+    /// Snapshot of current context budget usage across system, tools, and transcript.
+    pub fn context_stats(&self) -> ContextStats {
+        let system_tokens = context::estimate_text_tokens(&self.settings.system);
+        let tools_tokens = context::estimate_tools_tokens(&self.tools.specs());
+        let messages_tokens = self.estimated_tokens();
+        ContextStats {
+            system_tokens,
+            tools_tokens,
+            messages_tokens,
+            total_estimated_tokens: system_tokens + tools_tokens + messages_tokens,
+            last_reported_input_tokens: self.last_input_tokens,
+            context_window: self.settings.context_window,
+            auto_compact: self.settings.auto_compact,
+            message_count: self.messages.len(),
+        }
+    }
+
+    /// Project convention files currently folded into the system prompt.
+    pub fn conventions(&self) -> &[ConventionFile] {
+        &self.settings.conventions
+    }
+
+    /// Re-scan project conventions from `cwd` and refresh the active system prompt.
+    pub fn reload_conventions(
+        &mut self,
+        config: &Config,
+        cwd: &std::path::Path,
+    ) -> Vec<ConventionFile> {
+        let (system, conventions) = config.effective_system_prompt_with_conventions(cwd);
+        self.settings.system = system;
+        self.settings.conventions = conventions.clone();
+        conventions
+    }
+
+    /// Condense earlier turns via LLM summarization (or prune old tool outputs if
+    /// there is only one turn so far). Returns `Ok(None)` when nothing can be compacted.
+    pub fn compact(
+        &mut self,
+        focus: Option<&str>,
+        _ui: &mut dyn Ui,
+    ) -> Result<Option<CompactionReport>> {
+        self.cancel.store(false, Ordering::SeqCst);
+        let before_messages = self.messages.len();
+        let before_tokens = self.context_stats().effective_tokens();
+        let keep_recent_tokens = (self.settings.context_window / 4).clamp(2_000, 24_000);
+
+        if let Some(split) = context::find_safe_split(&self.messages, keep_recent_tokens) {
+            let prefix = self.messages[..split].to_vec();
+            let summary = self.summarize_prefix(&prefix, focus)?;
+            self.messages = context::build_compacted_messages(&summary, &self.messages[split..]);
+            self.last_input_tokens = None;
+            let after_tokens = self.context_stats().effective_tokens();
+            return Ok(Some(CompactionReport {
+                before_messages,
+                after_messages: self.messages.len(),
+                before_tokens,
+                after_tokens,
+                pruned_tool_results: 0,
+                used_llm_summary: true,
+            }));
+        }
+
+        let pruned = context::prune_old_tool_results(
+            &mut self.messages,
+            2,
+            context::PRUNE_MIN_TOOL_RESULT_BYTES,
+        );
+        if pruned == 0 {
+            return Ok(None);
+        }
+        self.last_input_tokens = None;
+        let after_tokens = self.context_stats().effective_tokens();
+        Ok(Some(CompactionReport {
+            before_messages,
+            after_messages: self.messages.len(),
+            before_tokens,
+            after_tokens,
+            pruned_tool_results: pruned,
+            used_llm_summary: false,
+        }))
     }
 
     /// Run one user turn to completion.
@@ -181,6 +275,8 @@ impl Agent {
             return Err(Error::Provider("prompt is empty".to_string()));
         }
         let turn_start = self.messages.len();
+        let mut pre_turn_backup: Option<Vec<Message>> = None;
+        let mut compacted = false;
         self.cancel.store(false, Ordering::SeqCst);
         let started = Instant::now();
         let usage_before = self.usage;
@@ -193,11 +289,18 @@ impl Agent {
 
         loop {
             if steps >= self.settings.max_steps {
-                self.messages.truncate(turn_start);
+                self.rollback_turn(pre_turn_backup, turn_start);
                 return Err(Error::Provider(format!(
                     "gave up after {} provider round-trips without a final answer",
                     self.settings.max_steps
                 )));
+            }
+            if self.settings.auto_compact
+                && let Err(error) =
+                    self.govern_context(ui, &mut pre_turn_backup, &mut compacted, turn_start)
+            {
+                self.rollback_turn(pre_turn_backup, turn_start);
+                return Err(error);
             }
             steps += 1;
 
@@ -213,12 +316,15 @@ impl Agent {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     ui.on_assistant_end();
-                    self.messages.truncate(turn_start);
+                    self.rollback_turn(pre_turn_backup, turn_start);
                     return Err(error);
                 }
             };
             ui.on_assistant_end();
             self.usage.add(outcome.usage);
+            if outcome.usage.input_tokens > 0 {
+                self.last_input_tokens = Some(outcome.usage.input_tokens);
+            }
 
             let calls: Vec<(String, String, Value)> = outcome
                 .blocks
@@ -248,6 +354,7 @@ impl Agent {
                             .saturating_sub(usage_before.output_tokens),
                     },
                     elapsed: started.elapsed(),
+                    compacted,
                 });
             }
 
@@ -266,6 +373,107 @@ impl Agent {
             }
             self.messages.push(Message::tool_results(results));
         }
+    }
+
+    fn rollback_turn(&mut self, backup: Option<Vec<Message>>, turn_start: usize) {
+        if let Some(saved) = backup {
+            self.messages = saved;
+        } else {
+            self.messages.truncate(turn_start);
+        }
+        self.last_input_tokens = None;
+    }
+
+    fn govern_context(
+        &mut self,
+        ui: &mut dyn Ui,
+        pre_turn_backup: &mut Option<Vec<Message>>,
+        compacted: &mut bool,
+        turn_start: usize,
+    ) -> Result<()> {
+        let threshold =
+            context::auto_compact_threshold(self.settings.context_window, self.settings.max_tokens);
+        if self.context_stats().effective_tokens() < threshold {
+            return Ok(());
+        }
+
+        if pre_turn_backup.is_none() {
+            *pre_turn_backup = Some(self.messages[..turn_start].to_vec());
+        }
+
+        let pruned = context::prune_old_tool_results(
+            &mut self.messages,
+            context::PRUNE_KEEP_RECENT_MESSAGES,
+            context::PRUNE_MIN_TOOL_RESULT_BYTES,
+        );
+        if pruned > 0 {
+            self.last_input_tokens = None;
+            *compacted = true;
+            ui.on_notice(&format!(
+                "context: pruned {pruned} old tool result{} (~{} tokens now)",
+                if pruned == 1 { "" } else { "s" },
+                self.context_stats().effective_tokens()
+            ));
+        }
+
+        if self.context_stats().effective_tokens() >= threshold {
+            let keep_recent_tokens = (self.settings.context_window / 4).clamp(2_000, 24_000);
+            if let Some(split) = context::find_safe_split(&self.messages, keep_recent_tokens) {
+                let before_count = self.messages.len();
+                let prefix = self.messages[..split].to_vec();
+                let summary = match self.summarize_prefix(&prefix, None) {
+                    Ok(summary) => summary,
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(_) => context::build_fallback_summary(&prefix),
+                };
+                self.messages =
+                    context::build_compacted_messages(&summary, &self.messages[split..]);
+                self.last_input_tokens = None;
+                *compacted = true;
+                ui.on_notice(&format!(
+                    "context: compacted {before_count} -> {} messages (~{} tokens now)",
+                    self.messages.len(),
+                    self.context_stats().effective_tokens()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn summarize_prefix(&mut self, prefix: &[Message], focus: Option<&str>) -> Result<String> {
+        let prompt = context::build_compaction_prompt(prefix, focus);
+        let request = OwnedRequest {
+            model: self.settings.model.clone(),
+            system: "You are summarizing an earlier coding session concisely and accurately."
+                .to_string(),
+            messages: vec![Message::user(prompt)],
+            tools: Vec::new(),
+            max_tokens: self.settings.max_tokens.min(2048),
+            temperature: 0.1,
+        };
+        let mut discard_ui = DiscardUi;
+        let mut text = String::new();
+        let outcome = self.call_provider(request, &mut discard_ui, &mut text)?;
+        self.usage.add(outcome.usage);
+        let summary = if text.trim().is_empty() {
+            outcome
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        } else {
+            text
+        };
+        if summary.trim().is_empty() {
+            return Err(Error::Provider(
+                "compaction returned an empty summary".to_string(),
+            ));
+        }
+        Ok(summary)
     }
 
     /// Run one provider call on a worker thread so Ctrl+C can interrupt it.
@@ -341,6 +549,10 @@ enum WorkerMessage {
     Event(StreamEvent),
     Finished(Result<StreamOutcome>),
 }
+
+struct DiscardUi;
+
+impl Ui for DiscardUi {}
 
 fn dispatch_event(ui: &mut dyn Ui, transcript: &mut String, event: StreamEvent) {
     match event {
@@ -421,6 +633,9 @@ mod tests {
             max_tokens: 100,
             temperature: 0.0,
             max_steps: 8,
+            context_window: 128_000,
+            auto_compact: true,
+            conventions: Vec::new(),
         }
     }
 
@@ -667,5 +882,148 @@ mod tests {
         assert_eq!(report.steps, 1);
         // 4 rehydrated messages + the new user turn + the final answer.
         assert_eq!(fresh.messages().len(), 6);
+    }
+
+    #[test]
+    fn manual_compact_summarizes_earlier_turns_and_preserves_recent_turn() {
+        let ws = temp_workspace("agent-compact");
+        let provider = ScriptedProvider::new(vec![vec![ContentBlock::text(
+            "Goal: inspect a.txt and continue with b.txt.",
+        )]]);
+        let mut agent = Agent::new(
+            Arc::new(provider),
+            ToolRegistry::builtin(false),
+            settings(),
+            ToolContext::new(ws.path(), false),
+        );
+        agent.set_messages(vec![
+            Message::user("first turn"),
+            Message::assistant(vec![ContentBlock::text("first reply")]),
+            Message::user("recent turn"),
+            Message::assistant(vec![ContentBlock::text("recent reply")]),
+        ]);
+
+        let report = agent
+            .compact(Some("b.txt"), &mut QuietUi)
+            .unwrap()
+            .expect("compaction report");
+        assert!(report.used_llm_summary);
+        assert_eq!(report.before_messages, 4);
+        assert_eq!(report.after_messages, 4);
+        assert!(agent.messages()[0].text().contains("inspect a.txt"));
+        assert_eq!(agent.messages()[2].text(), "recent turn");
+        assert_eq!(agent.messages()[3].text(), "recent reply");
+    }
+
+    #[test]
+    fn auto_governance_prunes_old_tool_results_and_compacts_when_over_budget() {
+        let ws = temp_workspace("agent-autogov");
+        let mut cfg = settings();
+        cfg.context_window = 4096;
+        cfg.max_tokens = 256;
+
+        // Response 1: compaction summary; Response 2: final answer for the new turn.
+        let provider = ScriptedProvider::new(vec![
+            vec![ContentBlock::text("Condensed earlier work.")],
+            vec![ContentBlock::text("all done")],
+        ]);
+        let mut agent = Agent::new(
+            Arc::new(provider),
+            ToolRegistry::builtin(false),
+            cfg,
+            ToolContext::new(ws.path(), false),
+        );
+
+        let huge_output = "line of output\n".repeat(900); // ~13.5KB -> > 3000 tokens
+        agent.set_messages(vec![
+            Message::user("step 1"),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "read".into(),
+                input: json!({"path": "big.txt"}),
+            }]),
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: huge_output,
+                is_error: false,
+            }]),
+            Message::assistant(vec![ContentBlock::text("read big.txt")]),
+            Message::user("step 2"),
+            Message::assistant(vec![ContentBlock::text("ok 2")]),
+        ]);
+
+        let report = agent.run_turn("final question", &mut QuietUi).unwrap();
+        assert!(report.compacted);
+        assert!(report.text.contains("all done"));
+        assert!(
+            agent.messages()[0]
+                .text()
+                .contains("Condensed earlier work")
+        );
+    }
+
+    #[test]
+    fn cancelled_turn_after_auto_compact_restores_original_messages() {
+        let ws = temp_workspace("agent-gov-cancel");
+        let mut cfg = settings();
+        cfg.context_window = 4096;
+        cfg.max_tokens = 256;
+
+        // First call (auto-compaction summary) succeeds, second call (endless) cancels.
+        struct CompactThenEndless {
+            calls: Mutex<usize>,
+        }
+        impl Provider for CompactThenEndless {
+            fn name(&self) -> &str {
+                "compact-then-endless"
+            }
+            fn stream(
+                &self,
+                _request: &ChatRequest<'_>,
+                sink: &mut dyn FnMut(StreamEvent) -> bool,
+            ) -> Result<StreamOutcome> {
+                let mut count = self.calls.lock().unwrap();
+                *count += 1;
+                if *count == 1 {
+                    return Ok(StreamOutcome {
+                        blocks: vec![ContentBlock::text("summary")],
+                        stop_reason: "stop".into(),
+                        usage: Usage::default(),
+                    });
+                }
+                loop {
+                    if !sink(StreamEvent::Text("tick".into())) {
+                        return Err(Error::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+
+        let mut agent = Agent::new(
+            Arc::new(CompactThenEndless {
+                calls: Mutex::new(0),
+            }),
+            ToolRegistry::builtin(false),
+            cfg,
+            ToolContext::new(ws.path(), false),
+        );
+        let original = vec![
+            Message::user("old turn"),
+            Message::assistant(vec![ContentBlock::text("word ".repeat(3500))]),
+            Message::user("second turn"),
+            Message::assistant(vec![ContentBlock::text("reply 2")]),
+        ];
+        agent.set_messages(original.clone());
+
+        let cancel = agent.cancel_handle();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let err = agent.run_turn("new turn", &mut QuietUi).unwrap_err();
+        canceller.join().unwrap();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert_eq!(agent.messages(), original.as_slice());
     }
 }

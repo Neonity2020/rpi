@@ -7,7 +7,7 @@ Thanks for your interest in contributing to `rpi`! This guide covers the project
 `rpi` aims to stay **small, readable, and dependency-light**:
 
 - **Synchronous core**: There is no async runtime (`tokio` / `async-std`). Blocking HTTP streaming (`ureq`) and sequential tool execution keep the control flow easy to trace and debug.
-- **Minimal dependencies**: `Cargo.toml` currently uses 6 direct crates (`dotenvy`, `regex`, `rustyline`, `serde`, `serde_json`, `ureq` with `rustls`). Please justify any new dependency carefully—avoid heavy transitive trees or native C/OpenSSL requirements.
+- **Minimal dependencies**: `Cargo.toml` currently uses 7 direct crates (`ctrlc`, `dotenvy`, `regex`, `rustyline`, `serde`, `serde_json`, `ureq` with `rustls` + `socks-proxy`). Please justify any new dependency carefully—avoid heavy transitive trees or native C/OpenSSL requirements.
 - **Thin binary, testable library**: Everything testable lives in the `rpi` library crate (`src/lib.rs`); `src/main.rs` is limited to CLI flag parsing and top-level wiring.
 - **Fail gracefully to the model**: Tool argument or execution errors should produce `ToolOutcome::err(...)` rather than panicking or aborting the session, allowing the LLM to self-correct.
 
@@ -34,7 +34,9 @@ cargo build && ./scripts/smoke.sh
 | [`src/config.rs`](src/config.rs) | Partial JSON config merge, `RPI_*` env parsing, provider key fallbacks, validation, key masking |
 | [`src/error.rs`](src/error.rs) | Flat `Error` enum, `Result<T>` alias, UTF-8-safe `clip` helper |
 | [`src/model.rs`](src/model.rs) | Provider-neutral `Role`, `ContentBlock`, `Message`, and `Usage` types |
-| [`src/agent.rs`](src/agent.rs) | Core `Agent::run_turn` loop (`Provider` ↔ `ToolRegistry`), step cap, transcript truncation |
+| [`src/conventions.rs`](src/conventions.rs) | Project convention discovery (`AGENTS.md`, `CLAUDE.md`, `.rpi/instructions.md`) with canonical dedup & size caps |
+| [`src/context.rs`](src/context.rs) | Model context windows, ASCII/CJK token estimation, Tier-1 tool-result pruning, Tier-2 safe split & compaction |
+| [`src/agent.rs`](src/agent.rs) | Core `Agent::run_turn` loop (`Provider` ↔ `ToolRegistry`), auto-governance, manual `compact`, rollback |
 | [`src/provider/mod.rs`](src/provider/mod.rs) | `Provider` trait, `http_agent` builder (timeouts & proxy control), `parse_tool_input`, error formatting |
 | [`src/provider/sse.rs`](src/provider/sse.rs) | Pull-based WHATWG Server-Sent Events parser shared by streaming providers |
 | [`src/provider/openai.rs`](src/provider/openai.rs) | OpenAI Chat Completions wire adapter (used by `openai` and `mimo`, streaming + JSON fallback) |
@@ -103,7 +105,7 @@ cargo build && ./scripts/smoke.sh
 
 ## Issues & Pull Requests
 
-- **Discuss scope changes first**: Before implementing features intentionally excluded from the current scope (e.g. context compaction, MCP, subagents, async runtime migration, or image inputs), open an issue to align on design and complexity budget.
+- **Discuss scope changes first**: Before implementing features intentionally excluded from the current scope (e.g. MCP, subagents, async runtime migration, or image inputs), open an issue to align on design and complexity budget.
 - **Keep PRs focused**: One fix or feature per PR with clear commit messages (e.g. `feat(tools): ...`, `fix(provider): ...`, `docs: ...`).
 - **PR checklist**:
   - [ ] Added or updated tests for the changed behavior
