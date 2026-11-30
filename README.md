@@ -22,11 +22,12 @@ See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals o
 ## Features
 
 - **Minimal & self-contained**: only 7 direct crate dependencies (`ureq` with `rustls` + `socks-proxy`, `serde`, `serde_json`, `regex`, `rustyline`, `dotenvy`, `ctrlc`)—no OpenSSL system dependency.
-- **Multi-provider streaming**: speaks OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo Token Plan over SSE, with automatic non-streaming JSON fallback.
+- **Multi-provider streaming & retries**: speaks OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo Token Plan over SSE, with automatic non-streaming JSON fallback and cancel-aware exponential backoff (`429`/`5xx`/transient I/O errors).
+- **Approval modes & change visibility**: `auto`, `ask` (interactive confirmation with high-risk re-prompting), and `read-only` modes, inline colored unified diffs on `write`/`edit`, and a session `/undo` stack guarded against external modifications.
 - **Project conventions loading**: automatically discovers `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` from `~/.rpi/` and the repository root down to `cwd` (with per-file/total caps and `--no-conventions` opt-out).
 - **Context governance**: ASCII + CJK-aware token budgeting, automatic Tier-1 pruning of stale tool outputs and Tier-2 conversation compaction before overflowing the model's context window, plus manual `/context` and `/compact`.
-- **Built-in coding tools**: `read`, `write`, `edit`, `ls`, `grep`, `find`, and `bash`, with argument validation and panic containment.
-- **Resumable transcripts**: every message, tool call/result, and compaction checkpoint is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be resumed with `--resume`.
+- **Built-in coding tools**: `read`, `write`, `edit`, `ls`, `grep`, `find`, and `bash`, with argument validation, panic containment, and Unix process-group reaping on timeout or `Ctrl+C`.
+- **Resumable transcripts**: every message, tool call/result, and compaction checkpoint is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be listed or resumed with `--resume`, `--session <ID>`, `/sessions`, and `/resume`.
 - **Interactive & scriptable**: rich streaming REPL (`StreamUi`) or pipe-friendly one-shot mode (`PlainUi` writing assistant output to stdout and diagnostics to stderr).
 
 ## Installation
@@ -44,7 +45,7 @@ cargo install --path .         # or install into ~/.cargo/bin/rpi
 
 Precedence (highest to lowest):
 
-1. **CLI flags** (`--provider`, `--model`, `--env-file`)
+1. **CLI flags** (`--provider`, `--model`, `--env-file`, `--approval`, `--read-only`, `--yes`, `--session`)
 2. **Process environment variables** (`RPI_*` and provider fallback keys)
 3. **`.env` file** (nearest `.env` walking up from the working directory, or `--env-file <PATH>`)
 4. **Config file** (`$RPI_CONFIG` or `~/.rpi/config.json`)
@@ -115,6 +116,8 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
   "temperature": 0.2,
   "max_steps": 32,
   "timeout_secs": 300,
+  "max_retries": 2,
+  "approval": "auto",
   "allow_shell": true
 }
 ```
@@ -132,9 +135,11 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 | `RPI_TEMPERATURE` | Sampling temperature in `0.0..=2.0` (default `0.2`) |
 | `RPI_MAX_STEPS` | Max provider round-trips per turn, clamped `1..=512` (default `32`) |
 | `RPI_TIMEOUT_SECS` | HTTP response/read timeout in seconds, clamped `1..=3600` (default `300`) |
+| `RPI_MAX_RETRIES` | Transient HTTP/network retry attempts, clamped `0..=5` (default `2`) |
 | `RPI_CONTEXT_WINDOW` | Override model context window in tokens (alias: `RPI_CONTEXT_TOKENS`; min `4096`) |
 | `RPI_AUTO_COMPACT` | `true`/`false` (default `true`); automatically prune/compact old turns near the context limit |
 | `RPI_LOAD_CONVENTIONS` | `true`/`false` (default `true`); load `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` |
+| `RPI_APPROVAL` | `read-only`, `ask`, or `auto` (default `auto`); controls mutating tools (`write`, `edit`, `bash`) |
 | `RPI_ALLOW_SHELL` | `true`/`false` (default `true`); set `false` to drop the `bash` tool |
 | `RPI_PROXY` | Proxy URL (HTTP/HTTPS/SOCKS); empty (`RPI_PROXY=`), `none`, or `off` disables environment proxies |
 | `RPI_CONFIG` | Alternate JSON config file path (overrides `~/.rpi/config.json`) |
@@ -165,6 +170,10 @@ Each file is capped at `32 KiB` and the combined section at `64 KiB`. Pass `--no
 rpi                                     # interactive REPL (default)
 rpi -p "summarise src/lib.rs"           # one-shot mode, answer on stdout
 rpi -r                                  # resume the latest session for this directory
+rpi --session 174                       # resume a session by ID or unique prefix
+rpi --approval ask                      # confirm before write, edit, or bash
+rpi --read-only -p "inspect src/"       # drop mutating tools from schema and execution
+rpi --yes --approval ask -p "apply fix" # override ask mode cleanly for scripts
 rpi -m claude-sonnet-4-5 --provider anthropic
 rpi --model=gpt-4o-mini --env-file=~/.config/rpi/work.env
 rpi --no-conventions -p "list exported types"
@@ -172,7 +181,7 @@ rpi --no-color -p "list exported types"
 rpi -- --flag-like-prompt-text
 ```
 
-All value flags (`-m`/`--model`, `--provider`, `--env-file`) accept both `--flag value` and `--flag=value` syntax. Use `-V`/`--version` for the version and `-h`/`--help` for CLI help. In one-shot mode, new session files are only created after a turn completes successfully so failed calls never hijack `--resume`.
+All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--session`) accept both `--flag value` and `--flag=value` syntax. Use `-V`/`--version` for the version and `-h`/`--help` for CLI help. In one-shot mode, new session files are only created after a turn completes successfully so failed calls never hijack `--resume`.
 
 ### Interactive REPL Commands
 
@@ -180,15 +189,19 @@ All value flags (`-m`/`--model`, `--provider`, `--env-file`) accept both `--flag
 |---|---|
 | `/help` (`/?`) | Show REPL commands and keybindings |
 | `/model [name]` | Show or switch the active model for this session |
-| `/tools` | List enabled tools |
+| `/approval [mode]` (`/mode`) | Show or switch approval mode (`read-only`, `ask`, `auto`) |
+| `/undo [n]` | Roll back the last `n` (default `1`) file `write`/`edit` changes |
+| `/tools` | List active tools under the current approval mode |
 | `/session` | Show the current session file path and message count |
+| `/sessions` | List saved sessions for the current working directory |
+| `/resume <id>` | Switch to a saved session by ID or unique prefix |
 | `/usage` (`/tokens`) | Show cumulative token usage and context utilization |
 | `/context` | Detailed context window budget breakdown |
 | `/compact [focus]` | Summarize earlier turns now and write a compaction checkpoint |
 | `/conventions [reload]` | List loaded project convention files or re-scan from disk |
 | `/system` | Print the active system prompt (including conventions) |
 | `/config` | Show effective configuration (with API key masked) and config path |
-| `/clear` | Reset conversation state and start a new session file |
+| `/clear` | Reset conversation state, undo history, and start a new session file |
 | `/exit` (`/quit`, `/q`) | Exit `rpi` |
 
 `Ctrl+C` has two distinct jobs:
@@ -201,10 +214,12 @@ All value flags (`-m`/`--model`, `--provider`, `--env-file`) accept both `--flag
 `Ctrl+D` exits immediately. `↑`/`↓` walk persistent input history stored in
 `~/.rpi/history.txt`.
 
-Interruption is cooperative: the request runs on a worker thread and the REPL
+Interruption is cooperative: the turn runs on a worker thread and the REPL
 polls a cancellation flag every 25 ms, so returning to the prompt is immediate
-even if the server is silent. The detached worker then stops at its next event
-(or at the HTTP read timeout) without blocking the next turn.
+even if a provider stream or `bash` subprocess is still running. Running `bash`
+commands also poll the cancellation flag and terminate their process group on
+Unix, while a detached provider request stops at its next event (or HTTP timeout)
+without blocking the next turn.
 
 ## Built-in Tools
 
@@ -224,32 +239,36 @@ even if the server is silent. The detached worker then stops at its next event
 - **Panic containment**: `ToolRegistry::run` wraps tool execution in `catch_unwind` and converts panics into tool errors.
 - **Bounded outputs**: every tool result is clipped head-and-tail to `32 KiB` (`MAX_TOOL_OUTPUT`) before reaching the model.
 - **Safe search & edits**: `grep` and `find` skip `.git`, `node_modules`, `target`, and other build directories, ignore symlinks (preventing cycles), and skip binary files; `edit` enforces strict UTF-8 so non-UTF-8 files are never silently corrupted.
-- **Deadlock-free shell execution**: `bash` drains stdout and stderr concurrently on background threads and kills the direct child at the timeout deadline (note: grandchild processes spawned by the shell are not reaped via process groups).
-- **Filesystem scope**: `allow_shell: false` removes the `bash` tool from the schema only (`write` and `edit` remain active); `read`, `write`, and `edit` run with the user's normal filesystem permissions and are not jailed to `cwd`.
+- **Deadlock-free & interruptible shell execution**: `bash` drains stdout and stderr concurrently on background threads, polls `Ctrl+C` cancellation while running, and on Unix places commands in their own `process_group(0)` so timeout or cancellation kills the entire process tree (`SIGKILL` on `-pid`).
+- **Approval & undo safety**: `read-only` strips mutating tools from both schemas and runtime execution; `ask` prompts before `write`/`edit`/`bash` with inline diffs and disables `[a]lways` for high-risk actions (outside-`cwd` paths or destructive shell commands); `/undo` verifies FNV-1a hashes so external edits are never silently overwritten.
+- **Transient failure resilience**: HTTP `429`/`500`/`502`/`503`/`529` responses and transient I/O errors are retried with bounded exponential backoff (honoring `Retry-After` up to 30s and `Ctrl+C`) when no response tokens have been emitted yet.
+- **Filesystem scope**: `allow_shell: false` removes the `bash` tool from the schema; `read`, `write`, and `edit` run with the user's normal filesystem permissions and flag paths outside `cwd` as high-risk under `ask` mode.
 
 ## Architecture
 
 ```text
 main.rs (CLI flags) ──▶ Config ──▶ provider::build ─┐
-                                                    ├──▶ Agent::run_turn ──▶ Ui (streaming output)
+                                                    ├──▶ Agent::run_turn ──▶ Ui (streaming + diffs)
 ToolRegistry (read/write/edit/ls/grep/find/bash) ───┘          │
                                                                └──▶ Session (append-only JSONL)
 ```
 
-- [`src/agent.rs`](src/agent.rs) — synchronous tool-calling loop (`max_steps` cap, token accounting, auto-governance, rollback).
+- [`src/agent.rs`](src/agent.rs) — synchronous tool-calling loop (`max_steps` cap, approval gating, `/undo` stack, transient retries, token accounting, auto-governance, rollback).
+- [`src/approval.rs`](src/approval.rs) — `ApprovalMode` (`read-only`, `ask`, `auto`), high-risk path/command assessment, and tool diff previews.
+- [`src/diff.rs`](src/diff.rs) — bounded LCS unified diff rendering and FNV-1a content hashing for `/undo` conflict checks.
 - [`src/conventions.rs`](src/conventions.rs) — project instruction discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`).
 - [`src/context.rs`](src/context.rs) — model context windows, ASCII/CJK token estimation, Tier-1 tool-result pruning, Tier-2 safe split & compaction, and Tier-3 turn dropping.
-- [`src/provider/`](src/provider/mod.rs) — wire adapters for OpenAI (`openai.rs`) and Anthropic (`anthropic.rs`), plus a shared WHATWG-compliant SSE parser (`sse.rs`).
+- [`src/provider/`](src/provider/mod.rs) — wire adapters for OpenAI (`openai.rs`) and Anthropic (`anthropic.rs`), retryable HTTP/transport classification, and a shared WHATWG-compliant SSE parser (`sse.rs`).
 - [`src/tools/`](src/tools/mod.rs) — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem, search, and shell tools.
-- [`src/session.rs`](src/session.rs) — append-only JSONL storage under `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` with compaction checkpoints (malformed lines are skipped on load).
+- [`src/session.rs`](src/session.rs) — append-only JSONL storage under `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` with compaction checkpoints and ID/prefix lookup.
 - [`src/ui.rs`](src/ui.rs) & [`src/interactive.rs`](src/interactive.rs) — `Ui` trait (`StreamUi` / `PlainUi`) and `rustyline`-backed REPL.
 
 Deliberately out of scope for now: image/multimodal inputs, MCP servers,
 subagents, and multi-provider failover.
 
-Cancellation boundary: `Ctrl+C` aborts an in-flight model request, but a tool
-that is already running (for example a long `bash` command) finishes first —
-the interrupt is observed before the next provider call.
+Cancellation boundary: `Ctrl+C` aborts in-flight model requests (including
+retry backoff waits) and cancels running `bash` process groups on Unix; fast
+in-process filesystem/search tools complete before the next cancel check.
 
 ## Development
 

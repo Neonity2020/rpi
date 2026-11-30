@@ -12,6 +12,8 @@ pub mod shell;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
@@ -48,6 +50,7 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
 pub struct ToolOutcome {
     pub content: String,
     pub is_error: bool,
+    pub diff: Option<String>,
 }
 
 impl ToolOutcome {
@@ -55,6 +58,7 @@ impl ToolOutcome {
         ToolOutcome {
             content: content.into(),
             is_error: false,
+            diff: None,
         }
     }
 
@@ -62,7 +66,13 @@ impl ToolOutcome {
         ToolOutcome {
             content: content.into(),
             is_error: true,
+            diff: None,
         }
+    }
+
+    pub fn with_diff(mut self, diff: Option<String>) -> Self {
+        self.diff = diff;
+        self
     }
 
     /// First line, clipped, for compact UI rendering.
@@ -82,6 +92,7 @@ impl ToolOutcome {
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub allow_shell: bool,
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl ToolContext {
@@ -89,7 +100,13 @@ impl ToolContext {
         ToolContext {
             cwd: cwd.into(),
             allow_shell,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// Resolve a user/model supplied path against the working directory.

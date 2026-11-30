@@ -18,6 +18,11 @@ pub enum Error {
     Json(serde_json::Error),
     /// Transport-level failure or non-2xx HTTP status.
     Http(String),
+    /// Retryable HTTP/transport failure (429/5xx, reset, timeout).
+    TransientHttp {
+        message: String,
+        retry_after: Option<std::time::Duration>,
+    },
     /// Invalid or missing configuration.
     Config(String),
     /// Provider returned an error / an unusable stream.
@@ -35,7 +40,9 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "io error: {e}"),
             Error::Json(e) => write!(f, "json error: {e}"),
-            Error::Http(m) => write!(f, "http error: {m}"),
+            Error::Http(m) | Error::TransientHttp { message: m, .. } => {
+                write!(f, "http error: {m}")
+            }
             Error::Config(m) => write!(f, "config error: {m}"),
             Error::Provider(m) => write!(f, "provider error: {m}"),
             Error::Tool(m) => write!(f, "tool error: {m}"),

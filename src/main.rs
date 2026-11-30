@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rpi::agent::AgentSettings;
+use rpi::approval::ApprovalMode;
 use rpi::config::{self, Config};
 use rpi::error::{Error, Result};
 use rpi::{
@@ -21,11 +22,15 @@ struct Cli {
     resume: bool,
     no_color: bool,
     no_conventions: bool,
+    read_only: bool,
+    yes: bool,
     help: bool,
     version: bool,
     model: Option<String>,
     provider: Option<String>,
     env_file: Option<String>,
+    approval: Option<String>,
+    session: Option<String>,
     prompt: Vec<String>,
 }
 
@@ -75,6 +80,15 @@ fn run() -> Result<()> {
     if cli.no_conventions {
         config.load_conventions = false;
     }
+    if let Some(raw) = cli.approval.as_deref() {
+        config.approval = ApprovalMode::parse(raw)?;
+    }
+    if cli.yes {
+        config.approval = ApprovalMode::Auto;
+    }
+    if cli.read_only {
+        config.approval = ApprovalMode::ReadOnly;
+    }
     config.validate()?;
 
     if config.api_key.is_none() {
@@ -106,7 +120,20 @@ fn run() -> Result<()> {
     }
 
     if interactive_mode {
-        let (mut session, mut persisted) = if cli.resume {
+        let (mut session, mut persisted) = if let Some(id) = cli.session.as_deref() {
+            match Session::load_by_id(&cwd, id)? {
+                Some((session, messages)) => {
+                    let count = messages.len();
+                    agent.set_messages(messages);
+                    (session, count)
+                }
+                None => {
+                    return Err(Error::Session(format!(
+                        "session '{id}' not found (run /sessions in interactive mode to list)"
+                    )));
+                }
+            }
+        } else if cli.resume {
             match Session::load_latest(&cwd)? {
                 Some((session, messages)) => {
                     let count = messages.len();
@@ -131,7 +158,19 @@ fn run() -> Result<()> {
     // One-shot mode: answer on stdout, tool activity on stderr. Defer creating
     // a new session file until the turn succeeds so failed calls do not leave
     // empty transcripts that hijack `--resume`.
-    let existing_session = if cli.resume {
+    let existing_session = if let Some(id) = cli.session.as_deref() {
+        match Session::load_by_id(&cwd, id)? {
+            Some((session, messages)) => {
+                agent.set_messages(messages);
+                Some(session)
+            }
+            None => {
+                return Err(Error::Session(format!(
+                    "session '{id}' not found (run /sessions in interactive mode to list)"
+                )));
+            }
+        }
+    } else if cli.resume {
         match Session::load_latest(&cwd)? {
             Some((session, messages)) => {
                 agent.set_messages(messages);
@@ -177,8 +216,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
             "-V" | "--version" => cli.version = true,
             "-p" | "--print" => cli.print = true,
             "--resume" | "-r" => cli.resume = true,
+            "--session" => cli.session = Some(next_value(&mut args, &arg)?),
             "--no-color" => cli.no_color = true,
             "--no-conventions" => cli.no_conventions = true,
+            "--approval" => cli.approval = Some(next_value(&mut args, &arg)?),
+            "--read-only" => cli.read_only = true,
+            "--yes" => cli.yes = true,
             "-m" | "--model" => cli.model = Some(next_value(&mut args, &arg)?),
             "--provider" => cli.provider = Some(next_value(&mut args, &arg)?),
             "--env-file" => cli.env_file = Some(next_value(&mut args, &arg)?),
@@ -192,6 +235,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
                         "-m" | "--model" => &mut cli.model,
                         "--provider" => &mut cli.provider,
                         "--env-file" => &mut cli.env_file,
+                        "--approval" => &mut cli.approval,
+                        "--session" => &mut cli.session,
                         _ => {
                             return Err(Error::Config(format!(
                                 "unknown option '{other}' (see --help)"
@@ -235,10 +280,14 @@ USAGE:
 OPTIONS:
     -p, --print                one-shot mode (also implied by a bare prompt)
     -r, --resume               resume the most recent session for this directory
+        --session <ID>         resume a specific session (exact id or unique prefix)
     -m, --model <MODEL>        model id (overrides config/env)
         --provider <NAME>      openai | anthropic | mimo
         --env-file <PATH>      load variables from this file instead of ./.env
-        --no-conventions       skip loading AGENTS.md / CLAUDE.md / .rpi/instructions.md
+        --approval <MODE>      auto | ask | read-only (default auto)
+        --read-only            alias for --approval read-only
+        --yes                  alias for --approval auto
+        --no-conventions       skip loading AGENTS.md / .rpi/rules.md / CLAUDE.md
         --no-color             disable ANSI colours
     -h, --help                 show this help
     -V, --version              print the version
@@ -253,7 +302,9 @@ CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
     RPI_TEMPERATURE       default 0.2
     RPI_MAX_STEPS         provider round-trips per turn, default 32
     RPI_TIMEOUT_SECS      HTTP read timeout, default 300
-    RPI_CONTEXT_WINDOW    override model context window size (tokens)
+    RPI_MAX_RETRIES       retries on transient 429/5xx/network errors, default 2
+    RPI_APPROVAL          auto | ask | read-only, default auto
+    RPI_CONTEXT_WINDOW    override model context window size (alias: RPI_CONTEXT_TOKENS)
     RPI_AUTO_COMPACT      true/false, default true
     RPI_LOAD_CONVENTIONS  true/false, default true
     RPI_ALLOW_SHELL       true/false, default true
@@ -282,8 +333,9 @@ EXAMPLES:
 
 SESSIONS:
     Transcripts are appended to ~/.rpi/sessions/<cwd-slug>/<timestamp>.jsonl.
-    Inside the REPL: /help, /model, /tools, /session, /usage, /context,
-    /compact, /conventions, /system, /config, /clear, /exit.
+    Inside the REPL: /help, /model, /approval, /undo, /tools, /session,
+    /sessions, /resume, /usage, /context, /compact, /conventions, /system,
+    /config, /clear, /exit.
 ";
 
 #[cfg(test)]
@@ -357,5 +409,14 @@ mod tests {
         assert!(cli.no_conventions);
         assert!(cli.print);
         assert_eq!(cli.prompt, vec!["hi"]);
+    }
+
+    #[test]
+    fn parses_approval_and_session_flags() {
+        let cli = parse(&["--approval=ask", "--session=170000", "--read-only", "--yes"]).unwrap();
+        assert_eq!(cli.approval.as_deref(), Some("ask"));
+        assert_eq!(cli.session.as_deref(), Some("170000"));
+        assert!(cli.read_only);
+        assert!(cli.yes);
     }
 }

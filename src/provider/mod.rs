@@ -129,8 +129,8 @@ pub(crate) fn offline_agent() -> ureq::Agent {
     http_agent(&config).expect("offline test agent")
 }
 
-/// Read an error response body and turn it into one actionable message.
-pub(crate) fn http_error(status: u16, reason: &str, body: &str) -> Error {
+/// Format an HTTP status error body into one actionable message.
+fn format_http_error(status: u16, reason: &str, body: &str) -> String {
     let detail = crate::error::clip(body, 2000);
     let hint = match status {
         401 | 403 => " (check the API key / RPI_API_KEY)",
@@ -138,7 +138,60 @@ pub(crate) fn http_error(status: u16, reason: &str, body: &str) -> Error {
         429 => " (rate limited; retry later)",
         _ => "",
     };
-    Error::Http(format!("{status} {reason}{hint}: {detail}"))
+    format!("{status} {reason}{hint}: {detail}")
+}
+
+/// Parse an integer `retry-after` header (seconds), clamped to `0..=30`s.
+pub(crate) fn parse_retry_after(headers: &ureq::http::HeaderMap) -> Option<Duration> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(30)))
+}
+
+/// Classify a non-2xx HTTP status into a retryable [`Error::TransientHttp`] or
+/// fatal [`Error::Http`].
+pub(crate) fn http_status_error(
+    status: u16,
+    reason: &str,
+    body: &str,
+    retry_after: Option<Duration>,
+) -> Error {
+    let message = format_http_error(status, reason, body);
+    if matches!(status, 429 | 500 | 502 | 503 | 529) {
+        Error::TransientHttp {
+            message,
+            retry_after,
+        }
+    } else {
+        Error::Http(message)
+    }
+}
+
+/// Classify a `ureq` transport failure into [`Error::TransientHttp`] or [`Error::Http`].
+///
+/// `ConnectionRefused` fails fast rather than retrying.
+pub(crate) fn transport_error(url: &str, err: ureq::Error) -> Error {
+    let message = format!("request to {url} failed: {err}");
+    let transient = match &err {
+        ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+        ),
+        _ => false,
+    };
+    if transient {
+        Error::TransientHttp {
+            message,
+            retry_after: None,
+        }
+    } else {
+        Error::Http(message)
+    }
 }
 
 /// Extract concatenated text from a provider content value that is either a
@@ -190,5 +243,51 @@ mod tests {
             };
             assert!(http_agent(&config).is_ok());
         }
+    }
+
+    #[test]
+    fn http_status_error_classifies_transient_vs_fatal() {
+        for status in [429, 500, 502, 503, 529] {
+            let err = http_status_error(status, "Err", "busy", Some(Duration::from_secs(2)));
+            assert!(
+                matches!(err, Error::TransientHttp { .. }),
+                "status {status} should be transient: {err}"
+            );
+        }
+        for status in [400, 401, 403, 404] {
+            let err = http_status_error(status, "Err", "bad", None);
+            assert!(
+                matches!(err, Error::Http(_)),
+                "status {status} should be fatal: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_error_retries_resets_and_fails_fast_on_connection_refused() {
+        let reset = transport_error(
+            "https://example.com",
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
+        );
+        assert!(matches!(reset, Error::TransientHttp { .. }), "{reset}");
+
+        let refused = transport_error(
+            "https://example.com",
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )),
+        );
+        assert!(matches!(refused, Error::Http(_)), "{refused}");
+    }
+
+    #[test]
+    fn parse_retry_after_clamps_seconds() {
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("retry-after", "120".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(30)));
     }
 }

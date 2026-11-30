@@ -11,6 +11,7 @@ use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
 use crate::agent::Agent;
+use crate::approval::ApprovalMode;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::session::Session;
@@ -104,17 +105,23 @@ fn banner(agent: &Agent, session: &Session, ui: &mut StreamUi, config: &Config, 
         agent.provider_name()
     );
     println!("{}", style.bold(&title));
+    let mode_note = if agent.approval_mode() == ApprovalMode::Auto {
+        String::new()
+    } else {
+        format!("   mode {}", agent.approval_mode())
+    };
     println!(
         "{}",
         style.dim(&format!(
-            "cwd {}   tools {}{}",
+            "cwd {}   tools {}{}{}",
             session.cwd.display(),
             agent.tool_names().join(", "),
             if config.allow_shell {
                 ""
             } else {
                 "   (shell disabled)"
-            }
+            },
+            mode_note
         ))
     );
     println!(
@@ -214,6 +221,7 @@ fn command(
         "/clear" => {
             let cwd = session.cwd.clone();
             agent.clear();
+            agent.clear_undo();
             *session = match session.path.parent() {
                 Some(dir) => Session::create_in(dir, &cwd, agent.model())?,
                 None => Session::create(&cwd, agent.model())?,
@@ -360,11 +368,84 @@ fn command(
         "/config" => {
             let mut effective = config.clone();
             effective.model = agent.model().to_string();
+            effective.approval = agent.approval_mode();
             ui.on_notice(&effective.summary());
             ui.on_notice(&format!(
                 "config file: {:?}",
                 crate::config::config_file_path()
             ));
+        }
+        "/approval" | "/mode" => {
+            if arg.is_empty() {
+                let always = agent.always_allowed_tools();
+                if always.is_empty() {
+                    ui.on_notice(&format!("approval: {}", agent.approval_mode()));
+                } else {
+                    ui.on_notice(&format!(
+                        "approval: {} (session always: {})",
+                        agent.approval_mode(),
+                        always.join(", ")
+                    ));
+                }
+            } else {
+                match ApprovalMode::parse(arg) {
+                    Ok(mode) => {
+                        agent.set_approval_mode(mode);
+                        ui.on_notice(&format!("approval mode set to {mode}"));
+                    }
+                    Err(e) => ui.on_notice(&format!("{e}")),
+                }
+            }
+        }
+        "/undo" => match agent.undo_last_edit() {
+            Ok(msg) => ui.on_notice(&msg),
+            Err(e) => ui.on_notice(&format!("{e}")),
+        },
+        "/sessions" => {
+            let listed = match session.path.parent() {
+                Some(dir) => Session::list_in(dir)?,
+                None => Session::list(&session.cwd)?,
+            };
+            if listed.is_empty() {
+                ui.on_notice("no saved sessions for this directory");
+            } else {
+                for item in listed.into_iter().take(15) {
+                    let marker = if item.id == session.id { "*" } else { " " };
+                    let model = if item.model.is_empty() {
+                        "-"
+                    } else {
+                        item.model.as_str()
+                    };
+                    ui.on_notice(&format!(
+                        "{marker} {}  ({} msgs, {model})  {}",
+                        item.id, item.message_count, item.preview
+                    ));
+                }
+            }
+        }
+        "/resume" => {
+            if arg.is_empty() {
+                ui.on_notice("usage: /resume <session-id-or-prefix> (see /sessions)");
+            } else {
+                let loaded = match session.path.parent() {
+                    Some(dir) => Session::load_by_id_in(dir, &session.cwd, arg),
+                    None => Session::load_by_id(&session.cwd, arg),
+                };
+                match loaded {
+                    Ok(Some((new_session, messages))) => {
+                        *persisted = messages.len();
+                        agent.set_messages(messages);
+                        agent.clear_undo();
+                        *session = new_session;
+                        ui.on_notice(&format!(
+                            "resumed session {} ({} messages)",
+                            session.id, *persisted
+                        ));
+                    }
+                    Ok(None) => ui.on_notice(&format!("session '{arg}' not found")),
+                    Err(e) => ui.on_notice(&format!("{e}")),
+                }
+            }
         }
         other => {
             ui.on_notice(&format!("unknown command '{other}' — try /help"));
@@ -377,8 +458,12 @@ const HELP: &str = "\
 commands:
   /help              show this help
   /model [name]      show or switch the model for this session
+  /approval [mode]   show or switch approval mode (auto | ask | read-only)
+  /undo              revert the most recent file edit or write
   /tools             list available tools
   /session           show the session file and message count
+  /sessions          list recent sessions for this directory
+  /resume <id>       switch to another saved session (exact id or prefix)
   /usage             token usage and context utilization
   /context           detailed context window breakdown
   /compact [focus]   summarize earlier turns to free context space
@@ -733,5 +818,82 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pinned_agent.context_stats().context_window, 32_768);
+    }
+
+    #[test]
+    fn approval_undo_sessions_and_resume_commands_work() {
+        let ws = temp_workspace("interactive-m2");
+        let sessions_dir = ws.path().join("sessions");
+
+        let config = Config {
+            model: "test-model".into(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(
+            std::sync::Arc::new(DummyProvider),
+            ToolRegistry::builtin(true),
+            AgentSettings::from_config(&config, ws.path()),
+            ToolContext::new(ws.path(), true),
+        );
+
+        let older = Session::create_in(&sessions_dir, ws.path(), "test-model").unwrap();
+        older.append(&Message::user("older prompt")).unwrap();
+        let older_id = older.id.clone();
+
+        let mut session = Session::create_in(&sessions_dir, ws.path(), "test-model").unwrap();
+        session.append(&Message::user("newer prompt")).unwrap();
+        let mut persisted = 1usize;
+        let mut ui = RecordingUi::default();
+
+        command(
+            "/approval read-only",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert_eq!(agent.approval_mode(), ApprovalMode::ReadOnly);
+        assert!(!agent.tool_names().contains(&"write"));
+
+        command(
+            "/undo",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert!(ui.notices.last().unwrap().contains("nothing to undo"));
+
+        command(
+            "/sessions",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert!(
+            ui.notices.iter().any(|n| n.contains("older prompt")),
+            "{:?}",
+            ui.notices
+        );
+
+        command(
+            &format!("/resume {older_id}"),
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert_eq!(session.id, older_id);
+        assert_eq!(persisted, 1);
+        assert_eq!(agent.messages()[0].text(), "older prompt");
     }
 }

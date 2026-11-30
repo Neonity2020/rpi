@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use super::sse::SseReader;
 use super::{
-    ChatRequest, Provider, StreamEvent, StreamOutcome, content_text, emit, http_agent, http_error,
-    parse_tool_input,
+    ChatRequest, Provider, StreamEvent, StreamOutcome, content_text, emit, http_agent,
+    http_status_error, parse_retry_after, parse_tool_input, transport_error,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -311,18 +311,20 @@ impl Provider for OpenAiProvider {
         }
         let mut response = builder
             .send_json(&body)
-            .map_err(|e| Error::Http(format!("request to {} failed: {e}", self.url)))?;
+            .map_err(|e| transport_error(&self.url, e))?;
 
         let status = response.status();
         if !status.is_success() {
+            let retry_after = parse_retry_after(response.headers());
             let detail = response
                 .body_mut()
                 .read_to_string()
                 .unwrap_or_else(|e| format!("<unreadable error body: {e}>"));
-            return Err(http_error(
+            return Err(http_status_error(
                 status.as_u16(),
                 status.canonical_reason().unwrap_or(""),
                 &detail,
+                retry_after,
             ));
         }
 

@@ -6,7 +6,8 @@
 //! process-group management); keep long-lived servers out of agent commands.
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,9 @@ impl Tool for BashTool {
     fn run(&self, args: &Value, ctx: &ToolContext) -> ToolOutcome {
         if !ctx.allow_shell {
             return ToolOutcome::err("shell access is disabled in this session");
+        }
+        if ctx.cancel.load(Ordering::SeqCst) {
+            return ToolOutcome::err("command interrupted by user (Ctrl+C)");
         }
         let command = match required_str(args, "command") {
             Ok(command) => command,
@@ -97,26 +101,36 @@ impl Tool for BashTool {
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut timed_out = false;
+        let mut cancelled = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {}
                 Err(e) => return ToolOutcome::err(format!("cannot wait for command: {e}")),
             }
+            if ctx.cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                kill_process_tree(&mut child);
+                break None;
+            }
             if Instant::now() >= deadline {
                 timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 break None;
             }
             std::thread::sleep(Duration::from_millis(15));
         };
 
+        let drain_wait = if cancelled || timed_out {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(5)
+        };
         let mut stdout = String::new();
         let mut stderr = String::new();
         let mut truncated_streams = Vec::new();
         for _ in 0..2 {
-            match receiver.recv_timeout(Duration::from_secs(5)) {
+            match receiver.recv_timeout(drain_wait) {
                 Ok((name, text, truncated)) => {
                     if truncated {
                         truncated_streams.push(name);
@@ -129,6 +143,10 @@ impl Tool for BashTool {
                 }
                 Err(_) => break,
             }
+        }
+
+        if cancelled {
+            return ToolOutcome::err("command interrupted by user (Ctrl+C)");
         }
 
         let mut body = String::new();
@@ -171,8 +189,31 @@ impl Tool for BashTool {
         ToolOutcome {
             content: clipped,
             is_error: failed,
+            diff: None,
         }
     }
+}
+
+#[cfg(unix)]
+fn kill_process_tree(child: &mut Child) {
+    let pid = child.id() as i32;
+    if pid > 0 {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // Negative PID targets the entire process group created by `process_group(0)`.
+        unsafe {
+            kill(-pid, 9);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_process_tree(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(windows)]
@@ -184,8 +225,11 @@ fn shell_command(command: &str) -> Command {
 
 #[cfg(not(windows))]
 fn shell_command(command: &str) -> Command {
+    use std::os::unix::process::CommandExt;
+
     let mut process = Command::new("sh");
     process.arg("-c").arg(command);
+    process.process_group(0);
     process
 }
 
@@ -277,5 +321,31 @@ mod tests {
         let outcome = BashTool.run(&json!({"command": "echo hi"}), &ctx);
         assert!(outcome.is_error);
         assert!(outcome.content.contains("disabled"));
+    }
+
+    #[test]
+    fn cancel_flag_kills_running_command_quickly() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let ws = temp_workspace("sh-cancel");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = ToolContext::new(ws.path(), true).with_cancel(Arc::clone(&cancel));
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let outcome = BashTool.run(&json!({"command": "sleep 30", "timeout_ms": 20000}), &ctx);
+        trigger.join().unwrap();
+
+        assert!(outcome.is_error);
+        assert!(
+            outcome.content.contains("interrupted"),
+            "{}",
+            outcome.content
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

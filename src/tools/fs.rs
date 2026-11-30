@@ -128,15 +128,22 @@ impl Tool for WriteTool {
                 }
             }
         }
+        let before = if !path.exists() {
+            Some(String::new())
+        } else {
+            read_utf8_file(&path, 1024 * 1024).ok()
+        };
         if let Err(e) = stdfs::write(&path, content.as_bytes()) {
             return ToolOutcome::err(format!("cannot write {}: {e}", path.display()));
         }
+        let label = ctx.display(&path);
+        let diff = before.and_then(|old| crate::diff::unified_diff(&label, &old, &content, 2, 40));
         let lines = content.lines().count();
         ToolOutcome::ok(format!(
-            "wrote {} bytes ({lines} lines) to {}",
+            "wrote {} bytes ({lines} lines) to {label}",
             content.len(),
-            ctx.display(&path)
         ))
+        .with_diff(diff)
     }
 }
 
@@ -213,13 +220,15 @@ impl Tool for EditTool {
         if let Err(e) = stdfs::write(&path, replaced.as_bytes()) {
             return ToolOutcome::err(format!("cannot write {}: {e}", path.display()));
         }
+        let label = ctx.display(&path);
+        let diff = crate::diff::unified_diff(&label, &text, &replaced, 2, 40);
         let count = if replace_all { occurrences } else { 1 };
         ToolOutcome::ok(format!(
-            "replaced {count} occurrence{} in {} ({} lines)",
+            "replaced {count} occurrence{} in {label} ({} lines)",
             if count == 1 { "" } else { "s" },
-            ctx.display(&path),
             replaced.lines().count()
         ))
+        .with_diff(diff)
     }
 }
 

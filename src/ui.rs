@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::approval::{ApprovalDecision, ApprovalRequest};
 use crate::tools::ToolOutcome;
 
 /// What the agent reports while working.
@@ -30,6 +31,11 @@ pub trait Ui {
 
     /// Informational line (commands, warnings, summaries).
     fn on_notice(&mut self, _message: &str) {}
+
+    /// Prompt the user to approve a mutating tool call when `approval = ask`.
+    fn confirm_tool(&mut self, _request: &ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::Deny(Some("interactive confirmation unavailable".to_string()))
+    }
 }
 
 /// ANSI styling that degrades to plain text when colours are unwanted.
@@ -172,6 +178,11 @@ impl Ui for StreamUi {
             self.style.dim(&text)
         };
         println!("{painted}");
+        if !outcome.is_error
+            && let Some(diff) = &outcome.diff
+        {
+            print!("{}", render_diff_lines(diff, self.style));
+        }
         let _ = std::io::stdout().flush();
     }
 
@@ -181,6 +192,61 @@ impl Ui for StreamUi {
         for line in message.lines() {
             println!("{}", self.style.dim(line));
         }
+    }
+
+    fn confirm_tool(&mut self, request: &ApprovalRequest) -> ApprovalDecision {
+        self.end_thinking();
+        self.ensure_newline();
+        println!(
+            "{}",
+            self.style
+                .cyan(&format!("? approve {} {}", request.tool, request.summary))
+        );
+        if let Some(diff) = &request.diff {
+            print!("{}", render_diff_lines(diff, self.style));
+        }
+        for warning in &request.warnings {
+            println!("{}", self.style.red(&format!("  ! {warning}")));
+        }
+        let prompt = if request.high_risk {
+            "  allow? [y]es / [n]o (high-risk requires explicit confirmation): "
+        } else {
+            "  allow? [y]es / [n]o / [a]lways: "
+        };
+        print!("{}", self.style.yellow(prompt));
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return ApprovalDecision::Deny(None);
+        }
+        parse_approval_input(&line, request.high_risk)
+    }
+}
+
+fn render_diff_lines(diff: &str, style: Style) -> String {
+    let mut out = String::new();
+    for line in diff.lines() {
+        let indented = format!("    {line}");
+        let painted = if line.starts_with('+') && !line.starts_with("+++") {
+            style.green(&indented)
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            style.red(&indented)
+        } else if line.starts_with("@@") {
+            style.cyan(&indented)
+        } else {
+            style.dim(&indented)
+        };
+        out.push_str(&painted);
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_approval_input(raw: &str, high_risk: bool) -> ApprovalDecision {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => ApprovalDecision::AllowOnce,
+        "a" | "always" if !high_risk => ApprovalDecision::AllowToolForSession,
+        _ => ApprovalDecision::Deny(None),
     }
 }
 
@@ -320,5 +386,32 @@ mod tests {
 
         ui.on_text("hi\n");
         assert!(!ui.line_open);
+    }
+
+    #[test]
+    fn approval_input_respects_high_risk_guard() {
+        assert_eq!(
+            parse_approval_input("y\n", false),
+            ApprovalDecision::AllowOnce
+        );
+        assert_eq!(
+            parse_approval_input("always\n", false),
+            ApprovalDecision::AllowToolForSession
+        );
+        assert_eq!(
+            parse_approval_input("always\n", true),
+            ApprovalDecision::Deny(None)
+        );
+        assert_eq!(
+            parse_approval_input("n\n", false),
+            ApprovalDecision::Deny(None)
+        );
+    }
+
+    #[test]
+    fn render_diff_lines_indents_plain_diff() {
+        let rendered = render_diff_lines("--- a/x\n+++ b/x\n-old\n+new\n", Style::plain());
+        assert!(rendered.contains("    -old\n"));
+        assert!(rendered.contains("    +new\n"));
     }
 }

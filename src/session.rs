@@ -62,6 +62,17 @@ pub struct Session {
     pub cwd: PathBuf,
 }
 
+/// Lightweight metadata for listing sessions without replaying full transcripts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub path: PathBuf,
+    pub created: u64,
+    pub model: String,
+    pub message_count: usize,
+    pub preview: String,
+}
+
 impl Session {
     /// Create a new session file under the per-working-directory session root.
     pub fn create(cwd: &Path, model: &str) -> Result<Session> {
@@ -199,6 +210,152 @@ impl Session {
         let messages = session.messages()?;
         Ok(Some((session, messages)))
     }
+
+    /// List sessions for `cwd`, newest first.
+    pub fn list(cwd: &Path) -> Result<Vec<SessionSummary>> {
+        let dir = sessions_dir(cwd)?;
+        Session::list_in(&dir)
+    }
+
+    /// List sessions inside an explicit directory, newest first.
+    pub fn list_in(dir: &Path) -> Result<Vec<SessionSummary>> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Ok(Vec::new());
+        };
+        let mut items: Vec<((u128, u64), SessionSummary)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+                .to_string();
+            let key = parse_session_key(&id);
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let (created, model) = parse_header_meta(&text, key.0 as u64);
+            let messages = parse_messages(&text);
+            let preview = first_prompt_preview(&messages);
+            items.push((
+                key,
+                SessionSummary {
+                    id,
+                    path,
+                    created,
+                    model,
+                    message_count: messages.len(),
+                    preview,
+                },
+            ));
+        }
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
+        Ok(items.into_iter().map(|(_, summary)| summary).collect())
+    }
+
+    /// Load a session for `cwd` by exact id or unique prefix.
+    pub fn load_by_id(cwd: &Path, id: &str) -> Result<Option<(Session, Vec<Message>)>> {
+        let dir = sessions_dir(cwd)?;
+        Session::load_by_id_in(&dir, cwd, id)
+    }
+
+    /// Load a session from an explicit directory by exact id or unique prefix.
+    pub fn load_by_id_in(
+        dir: &Path,
+        cwd: &Path,
+        id: &str,
+    ) -> Result<Option<(Session, Vec<Message>)>> {
+        let query = id.trim();
+        if query.is_empty() {
+            return Err(Error::Session("session id must not be empty".to_string()));
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Ok(None);
+        };
+        let mut prefix_matches: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if stem == query {
+                let session = Session {
+                    id: stem,
+                    path,
+                    cwd: cwd.to_path_buf(),
+                };
+                let messages = session.messages()?;
+                return Ok(Some((session, messages)));
+            }
+            if stem.starts_with(query) {
+                prefix_matches.push((stem, path));
+            }
+        }
+        match prefix_matches.len() {
+            0 => Ok(None),
+            1 => {
+                let (stem, path) = prefix_matches.remove(0);
+                let session = Session {
+                    id: stem,
+                    path,
+                    cwd: cwd.to_path_buf(),
+                };
+                let messages = session.messages()?;
+                Ok(Some((session, messages)))
+            }
+            _ => {
+                prefix_matches.sort_by(|a, b| a.0.cmp(&b.0));
+                let names: Vec<&str> = prefix_matches.iter().map(|(s, _)| s.as_str()).collect();
+                Err(Error::Session(format!(
+                    "ambiguous session id '{query}'; matches: {}",
+                    names.join(", ")
+                )))
+            }
+        }
+    }
+}
+
+fn parse_header_meta(text: &str, fallback_created: u64) -> (u64, String) {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(header) = serde_json::from_str::<Header>(trimmed)
+            && header.kind == "header"
+        {
+            return (header.created, header.model);
+        }
+    }
+    (fallback_created, String::new())
+}
+
+fn first_prompt_preview(messages: &[Message]) -> String {
+    for message in messages {
+        if crate::context::is_plain_user_message(message) {
+            let text = message.text();
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !line.is_empty() {
+                if line.len() <= 60 {
+                    return line;
+                }
+                let mut end = 60;
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return format!("{}…", line[..end].trim_end());
+            }
+        }
+    }
+    "(empty)".to_string()
 }
 
 /// Parse a session file body, skipping malformed or unknown lines.
@@ -400,6 +557,49 @@ mod tests {
         assert_eq!(loaded[0].text(), "summary");
         assert_eq!(loaded[1].text(), "acknowledged");
         assert_eq!(loaded[2].text(), "new turn");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_and_load_by_id_support_prefix_and_sort_newest_first() {
+        let dir = std::env::temp_dir().join(format!("rpi-session-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for (name, prompt) in [
+            ("1000.jsonl", "first task"),
+            ("2000.jsonl", "second task"),
+            ("2000-1.jsonl", "third task"),
+        ] {
+            let body = format!(
+                "{{\"type\":\"header\",\"version\":1,\"id\":\"{}\",\"cwd\":\".\",\"created\":1,\"model\":\"m\"}}\n\
+                 {{\"type\":\"message\",\"ts\":1,\"message\":{{\"role\":\"user\",\"blocks\":[{{\"type\":\"text\",\"text\":\"{prompt}\"}}]}}}}\n",
+                name.trim_end_matches(".jsonl")
+            );
+            fs::write(dir.join(name), body).unwrap();
+        }
+
+        let listed = Session::list_in(&dir).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["2000-1", "2000", "1000"]);
+        assert_eq!(listed[0].preview, "third task");
+
+        let (loaded, msgs) = Session::load_by_id_in(&dir, &dir, "100")
+            .unwrap()
+            .expect("prefix match");
+        assert_eq!(loaded.id, "1000");
+        assert_eq!(msgs[0].text(), "first task");
+
+        let err = Session::load_by_id_in(&dir, &dir, "2000")
+            .unwrap()
+            .expect("exact match beats prefix");
+        assert_eq!(err.0.id, "2000");
+
+        let amb = Session::load_by_id_in(&dir, &dir, "200")
+            .unwrap_err()
+            .to_string();
+        assert!(amb.contains("ambiguous"), "{amb}");
 
         fs::remove_dir_all(&dir).ok();
     }

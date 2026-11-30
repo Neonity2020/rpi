@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::approval::ApprovalMode;
 use crate::error::{Error, Result};
 
 /// Provider identifiers understood by [`crate::provider::build`].
@@ -53,6 +54,10 @@ pub struct Config {
     pub auto_compact: bool,
     /// Load project convention files (`AGENTS.md`, `CLAUDE.md`, `.rpi/instructions.md`).
     pub load_conventions: bool,
+    /// Tool permission mode (`auto`, `ask`, or `read-only`).
+    pub approval: ApprovalMode,
+    /// Maximum automatic retries on transient provider errors (0..=5).
+    pub max_retries: usize,
 }
 
 impl Default for Config {
@@ -73,6 +78,8 @@ impl Default for Config {
             context_window: None,
             auto_compact: true,
             load_conventions: true,
+            approval: ApprovalMode::Auto,
+            max_retries: 2,
         }
     }
 }
@@ -93,6 +100,8 @@ struct PartialConfig {
     context_window: Option<u64>,
     auto_compact: Option<bool>,
     load_conventions: Option<bool>,
+    approval: Option<ApprovalMode>,
+    max_retries: Option<usize>,
 }
 
 impl Config {
@@ -174,6 +183,12 @@ impl Config {
         if let Some(v) = parsed.load_conventions {
             self.load_conventions = v;
         }
+        if let Some(v) = parsed.approval {
+            self.approval = v;
+        }
+        if let Some(v) = parsed.max_retries {
+            self.max_retries = v;
+        }
         Ok(())
     }
 
@@ -232,6 +247,12 @@ impl Config {
         }
         if let Some(v) = nonempty("RPI_LOAD_CONVENTIONS") {
             self.load_conventions = parse_bool(&v);
+        }
+        if let Some(v) = nonempty("RPI_APPROVAL") {
+            self.approval = ApprovalMode::parse(&v)?;
+        }
+        if let Some(v) = nonempty("RPI_MAX_RETRIES") {
+            self.max_retries = parse_env("RPI_MAX_RETRIES", &v)?;
         }
         Ok(())
     }
@@ -300,6 +321,7 @@ impl Config {
         }
         self.max_steps = self.max_steps.clamp(1, 512);
         self.timeout_secs = self.timeout_secs.clamp(1, 3600);
+        self.max_retries = self.max_retries.min(5);
         if let Some(window) = self.context_window
             && window < 4096
         {
@@ -366,11 +388,13 @@ impl Config {
             None => "none".to_string(),
         };
         format!(
-            "provider={} model={} base_url={} api_key={}",
+            "provider={} model={} base_url={} api_key={} approval={} max_retries={}",
             self.provider,
             self.model,
             self.effective_base_url(),
-            key
+            key,
+            self.approval,
+            self.max_retries
         )
     }
 }
@@ -715,5 +739,27 @@ mod tests {
             .apply_env_with(|key| (key == "RPI_CONTEXT_TOKENS").then(|| "32768".to_string()))
             .unwrap();
         assert_eq!(alias.context_window, Some(32768));
+    }
+
+    #[test]
+    fn approval_and_retry_env_vars_are_parsed_and_clamped() {
+        let mut config = Config::default();
+        config
+            .apply_env_with(|key| match key {
+                "RPI_APPROVAL" => Some("read-only".to_string()),
+                "RPI_MAX_RETRIES" => Some("99".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(config.approval, ApprovalMode::ReadOnly);
+        config.validate().unwrap();
+        assert_eq!(config.max_retries, 5);
+
+        let mut bad = Config::default();
+        let err = bad
+            .apply_env_with(|key| (key == "RPI_APPROVAL").then(|| "invalid".to_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown approval mode"), "{err}");
     }
 }

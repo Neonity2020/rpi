@@ -36,7 +36,9 @@ cargo build && ./scripts/smoke.sh
 | [`src/model.rs`](src/model.rs) | Provider-neutral `Role`, `ContentBlock`, `Message`, and `Usage` types |
 | [`src/conventions.rs`](src/conventions.rs) | Project convention discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`) with canonical dedup & size caps |
 | [`src/context.rs`](src/context.rs) | Model context windows, ASCII/CJK token estimation, Tier-1 pruning, Tier-2 safe split & compaction, Tier-3 turn dropping |
-| [`src/agent.rs`](src/agent.rs) | Core `Agent::run_turn` loop (`Provider` ↔ `ToolRegistry`), auto-governance, manual `compact`, rollback |
+| [`src/approval.rs`](src/approval.rs) | `ApprovalMode` (`read-only`/`ask`/`auto`), high-risk path/command assessment, tool diff previews |
+| [`src/diff.rs`](src/diff.rs) | Bounded LCS unified diff formatter and FNV-1a content hashing for `/undo` conflict checks |
+| [`src/agent.rs`](src/agent.rs) | Core `Agent::run_turn` loop (`Provider` ↔ `ToolRegistry`), approval gating, `/undo` stack, transient retries, auto-governance |
 | [`src/provider/mod.rs`](src/provider/mod.rs) | `Provider` trait, `http_agent` builder (timeouts & proxy control), `parse_tool_input`, error formatting |
 | [`src/provider/sse.rs`](src/provider/sse.rs) | Pull-based WHATWG Server-Sent Events parser shared by streaming providers |
 | [`src/provider/openai.rs`](src/provider/openai.rs) | OpenAI Chat Completions wire adapter (used by `openai` and `mimo`, streaming + JSON fallback) |

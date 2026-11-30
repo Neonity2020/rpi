@@ -4,6 +4,8 @@
 //! requesting tools. Every assistant message and every tool result is appended
 //! to the in-memory transcript, which is also what the caller persists.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -11,14 +13,19 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::approval::{self, ApprovalDecision, ApprovalMode, ApprovalRequest};
 use crate::config::Config;
 use crate::context::{self, ContextStats};
 use crate::conventions::ConventionFile;
+use crate::diff::fnv1a_64;
 use crate::error::{Error, Result};
 use crate::model::{ContentBlock, Message, Usage};
 use crate::provider::{ChatRequest, Provider, StreamEvent, StreamOutcome, ToolSpec};
-use crate::tools::{ToolContext, ToolRegistry};
-use crate::ui::Ui;
+use crate::tools::{ToolContext, ToolOutcome, ToolRegistry};
+use crate::ui::{Ui, format_duration, preview_args};
+
+const MAX_UNDO_ENTRIES: usize = 50;
+const MAX_UNDO_BYTES: usize = 4 * 1024 * 1024;
 
 /// Model-facing knobs for one session.
 #[derive(Clone, Debug)]
@@ -31,6 +38,8 @@ pub struct AgentSettings {
     pub context_window: u64,
     pub auto_compact: bool,
     pub conventions: Vec<ConventionFile>,
+    pub approval: ApprovalMode,
+    pub max_retries: usize,
 }
 
 impl AgentSettings {
@@ -45,8 +54,18 @@ impl AgentSettings {
             context_window: config.effective_context_window(),
             auto_compact: config.auto_compact,
             conventions,
+            approval: config.approval,
+            max_retries: config.max_retries,
         }
     }
+}
+
+struct FileUndoEntry {
+    path: PathBuf,
+    display: String,
+    before: Option<Vec<u8>>,
+    after_hash: Option<u64>,
+    after_len: Option<usize>,
 }
 
 /// Summary of one context-compaction pass.
@@ -87,6 +106,8 @@ pub struct Agent {
     usage: Usage,
     last_input_tokens: Option<u64>,
     cancel: Arc<AtomicBool>,
+    always_allowed: HashSet<String>,
+    undo_stack: Vec<FileUndoEntry>,
 }
 
 impl Agent {
@@ -94,8 +115,10 @@ impl Agent {
         provider: Arc<dyn Provider>,
         tools: ToolRegistry,
         settings: AgentSettings,
-        ctx: ToolContext,
+        mut ctx: ToolContext,
     ) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        ctx.cancel = Arc::clone(&cancel);
         Agent {
             provider,
             tools,
@@ -104,7 +127,9 @@ impl Agent {
             messages: Vec::new(),
             usage: Usage::default(),
             last_input_tokens: None,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
+            always_allowed: HashSet::new(),
+            undo_stack: Vec::new(),
         }
     }
 
@@ -140,12 +165,81 @@ impl Agent {
         self.settings.context_window = window;
     }
 
+    pub fn approval_mode(&self) -> ApprovalMode {
+        self.settings.approval
+    }
+
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        self.settings.approval = mode;
+        self.always_allowed.clear();
+    }
+
+    pub fn always_allowed_tools(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.always_allowed.iter().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn undo_count(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn clear_undo(&mut self) {
+        self.undo_stack.clear();
+    }
+
+    /// Revert the most recent `write` or `edit` made during this session,
+    /// refusing to overwrite files modified externally since the tool ran.
+    pub fn undo_last_edit(&mut self) -> Result<String> {
+        let Some(entry) = self.undo_stack.pop() else {
+            return Err(Error::Tool("nothing to undo in this session".to_string()));
+        };
+        if let (Some(expected_hash), Some(expected_len)) = (entry.after_hash, entry.after_len) {
+            let matches_expected = match std::fs::read(&entry.path) {
+                Ok(current) => current.len() == expected_len && fnv1a_64(&current) == expected_hash,
+                Err(_) => false,
+            };
+            if !matches_expected {
+                self.undo_stack.push(entry);
+                return Err(Error::Tool(
+                    "cannot undo: target file was modified externally after the edit".to_string(),
+                ));
+            }
+        }
+        match &entry.before {
+            Some(previous) => {
+                std::fs::write(&entry.path, previous)?;
+                Ok(format!(
+                    "reverted {} ({} bytes restored)",
+                    entry.display,
+                    previous.len()
+                ))
+            }
+            None => {
+                std::fs::remove_file(&entry.path)?;
+                Ok(format!("removed newly created {}", entry.display))
+            }
+        }
+    }
+
     pub fn system_prompt(&self) -> &str {
         &self.settings.system
     }
 
     pub fn tool_names(&self) -> Vec<&'static str> {
-        self.tools.names()
+        let mut names = self.tools.names();
+        if self.settings.approval == ApprovalMode::ReadOnly {
+            names.retain(|name| !approval::is_mutating_tool(name));
+        }
+        names
+    }
+
+    fn active_tool_specs(&self) -> Vec<ToolSpec> {
+        let mut specs = self.tools.specs();
+        if self.settings.approval == ApprovalMode::ReadOnly {
+            specs.retain(|spec| !approval::is_mutating_tool(&spec.name));
+        }
+        specs
     }
 
     /// Cumulative usage for the whole process.
@@ -190,7 +284,7 @@ impl Agent {
     /// Snapshot of current context budget usage across system, tools, and transcript.
     pub fn context_stats(&self) -> ContextStats {
         let system_tokens = context::estimate_text_tokens(&self.settings.system);
-        let tools_tokens = context::estimate_tools_tokens(&self.tools.specs());
+        let tools_tokens = context::estimate_tools_tokens(&self.active_tool_specs());
         let messages_tokens = self.estimated_tokens();
         ContextStats {
             system_tokens,
@@ -297,7 +391,7 @@ impl Agent {
         let usage_before = self.usage;
         self.messages.push(Message::user(input));
 
-        let specs = self.tools.specs();
+        let specs = self.active_tool_specs();
         let mut transcript = String::new();
         let mut steps = 0usize;
         let mut tool_calls = 0usize;
@@ -380,10 +474,18 @@ impl Agent {
 
             let mut results = Vec::with_capacity(calls.len());
             for (id, name, input) in calls {
+                if self.cancel.load(Ordering::SeqCst) {
+                    self.rollback_turn(pre_turn_backup, turn_start);
+                    return Err(Error::Cancelled);
+                }
                 tool_calls += 1;
                 ui.on_tool_start(&name, &input);
                 let tool_started = Instant::now();
-                let result = self.tools.run(&name, &input, &self.ctx);
+                let result = self.execute_tool(&name, &input, ui);
+                if self.cancel.load(Ordering::SeqCst) {
+                    self.rollback_turn(pre_turn_backup, turn_start);
+                    return Err(Error::Cancelled);
+                }
                 ui.on_tool_result(&name, &result, tool_started.elapsed());
                 results.push(ContentBlock::ToolResult {
                     tool_use_id: id,
@@ -393,6 +495,94 @@ impl Agent {
             }
             self.messages.push(Message::tool_results(results));
         }
+    }
+
+    fn execute_tool(&mut self, name: &str, input: &Value, ui: &mut dyn Ui) -> ToolOutcome {
+        if approval::is_mutating_tool(name) {
+            match self.settings.approval {
+                ApprovalMode::ReadOnly => {
+                    return ToolOutcome::err(format!(
+                        "tool '{name}' is disabled in read-only mode"
+                    ));
+                }
+                ApprovalMode::Ask => {
+                    let (warnings, high_risk) = approval::assess_risk(name, input, &self.ctx.cwd);
+                    if high_risk || !self.always_allowed.contains(name) {
+                        let diff = approval::preview_tool_diff(name, input, &self.ctx);
+                        let request = ApprovalRequest {
+                            tool: name.to_string(),
+                            summary: preview_args(input),
+                            diff,
+                            warnings,
+                            high_risk,
+                        };
+                        match ui.confirm_tool(&request) {
+                            ApprovalDecision::AllowOnce => {}
+                            ApprovalDecision::AllowToolForSession => {
+                                if !high_risk {
+                                    self.always_allowed.insert(name.to_string());
+                                }
+                            }
+                            ApprovalDecision::Deny(reason) => {
+                                let detail = reason.unwrap_or_else(|| {
+                                    format!("user denied execution of '{name}'")
+                                });
+                                return ToolOutcome::err(detail);
+                            }
+                        }
+                    }
+                }
+                ApprovalMode::Auto => {}
+            }
+        }
+
+        let undo_prep = if matches!(name, "write" | "edit") {
+            self.prepare_undo(input)
+        } else {
+            None
+        };
+
+        let outcome = self.tools.run(name, input, &self.ctx);
+        if !outcome.is_error
+            && let Some((path, display, before)) = undo_prep
+        {
+            self.push_undo(path, display, before);
+        }
+        outcome
+    }
+
+    fn prepare_undo(&self, input: &Value) -> Option<(PathBuf, String, Option<Vec<u8>>)> {
+        let raw_path = input.get("path").and_then(Value::as_str)?;
+        let path = self.ctx.resolve(raw_path);
+        let display = self.ctx.display(&path);
+        if !path.exists() {
+            return Some((path, display, None));
+        }
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() as usize > MAX_UNDO_BYTES {
+            return None;
+        }
+        let before = std::fs::read(&path).ok()?;
+        Some((path, display, Some(before)))
+    }
+
+    fn push_undo(&mut self, path: PathBuf, display: String, before: Option<Vec<u8>>) {
+        let (after_hash, after_len) = match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() <= MAX_UNDO_BYTES => {
+                (Some(fnv1a_64(&bytes)), Some(bytes.len()))
+            }
+            _ => (None, None),
+        };
+        if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(FileUndoEntry {
+            path,
+            display,
+            before,
+            after_hash,
+            after_len,
+        });
     }
 
     fn rollback_turn(&mut self, backup: Option<Vec<Message>>, turn_start: usize) {
@@ -522,17 +712,46 @@ impl Agent {
         Ok(summary)
     }
 
-    /// Run one provider call on a worker thread so Ctrl+C can interrupt it.
-    ///
-    /// The worker is detached: when the turn is cancelled the receiver is
-    /// dropped, the worker's next `sink` call returns `false`, and the
-    /// provider stops. A worker blocked on a silent socket lingers until the
-    /// HTTP read timeout, but it never blocks the REPL or the next turn.
+    /// Run one provider call on a worker thread so Ctrl+C can interrupt it,
+    /// retrying transient HTTP/transport failures before any output is emitted.
     fn call_provider(
         &self,
         request: OwnedRequest,
         ui: &mut dyn Ui,
         transcript: &mut String,
+    ) -> Result<StreamOutcome> {
+        let mut attempt = 0usize;
+        loop {
+            let mut emitted_any = false;
+            match self.call_provider_once(&request, ui, transcript, &mut emitted_any) {
+                Ok(outcome) => return Ok(outcome),
+                Err(Error::TransientHttp {
+                    message,
+                    retry_after,
+                }) if !emitted_any && attempt < self.settings.max_retries => {
+                    attempt += 1;
+                    let delay = retry_after
+                        .unwrap_or_else(|| Duration::from_millis(500 * (1u64 << (attempt - 1))))
+                        .min(Duration::from_secs(30));
+                    ui.on_notice(&format!(
+                        "provider error ({message}); retrying ({attempt}/{}) in {}…",
+                        self.settings.max_retries,
+                        format_duration(delay)
+                    ));
+                    self.sleep_cancelable(delay)?;
+                }
+                Err(Error::TransientHttp { message, .. }) => return Err(Error::Http(message)),
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
+    fn call_provider_once(
+        &self,
+        request: &OwnedRequest,
+        ui: &mut dyn Ui,
+        transcript: &mut String,
+        emitted_any: &mut bool,
     ) -> Result<StreamOutcome> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
@@ -540,17 +759,25 @@ impl Agent {
         let provider = Arc::clone(&self.provider);
         let cancelled = Arc::clone(&self.cancel);
         let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(128);
+        let owned = OwnedRequest {
+            model: request.model.clone(),
+            system: request.system.clone(),
+            messages: request.messages.clone(),
+            tools: request.tools.clone(),
+            max_tokens: request.max_tokens,
+            temperature: request.temperature,
+        };
 
         std::thread::Builder::new()
             .name("rpi-provider".to_string())
             .spawn(move || {
                 let chat = ChatRequest {
-                    model: &request.model,
-                    system: &request.system,
-                    messages: &request.messages,
-                    tools: &request.tools,
-                    max_tokens: request.max_tokens,
-                    temperature: request.temperature,
+                    model: &owned.model,
+                    system: &owned.system,
+                    messages: &owned.messages,
+                    tools: &owned.tools,
+                    max_tokens: owned.max_tokens,
+                    temperature: owned.temperature,
                 };
                 let mut sink = |event: StreamEvent| {
                     if cancelled.load(Ordering::SeqCst) {
@@ -568,7 +795,12 @@ impl Agent {
                 return Err(Error::Cancelled);
             }
             match receiver.recv_timeout(Duration::from_millis(25)) {
-                Ok(WorkerMessage::Event(event)) => dispatch_event(ui, transcript, event),
+                Ok(WorkerMessage::Event(event)) => {
+                    if matches!(event, StreamEvent::Text(_) | StreamEvent::Thinking(_)) {
+                        *emitted_any = true;
+                    }
+                    dispatch_event(ui, transcript, event);
+                }
                 Ok(WorkerMessage::Finished(outcome)) => return outcome,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
@@ -578,6 +810,21 @@ impl Agent {
                 }
             }
         }
+    }
+
+    fn sleep_cancelable(&self, duration: Duration) -> Result<()> {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(Error::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
     }
 }
 
@@ -682,6 +929,8 @@ mod tests {
             context_window: 128_000,
             auto_compact: true,
             conventions: Vec::new(),
+            approval: ApprovalMode::Auto,
+            max_retries: 2,
         }
     }
 
@@ -1143,5 +1392,226 @@ mod tests {
         assert_eq!(report.text, "final answer");
         // Exactly 3 provider calls: 1 summary + 1 tool step + 1 final step.
         assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn read_only_mode_omits_and_blocks_mutating_tools() {
+        let ws = temp_workspace("agent-ro");
+        let mut cfg = settings();
+        cfg.approval = ApprovalMode::ReadOnly;
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "write".into(),
+                input: json!({"path": "x.txt", "content": "nope"}),
+            }],
+            vec![ContentBlock::text("stopped")],
+        ]));
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::builtin(true),
+            cfg,
+            ToolContext::new(ws.path(), true),
+        );
+        assert!(!agent.tool_names().contains(&"write"));
+        assert!(!agent.tool_names().contains(&"edit"));
+        assert!(!agent.tool_names().contains(&"bash"));
+
+        agent.run_turn("write x.txt", &mut QuietUi).unwrap();
+        assert!(!ws.path().join("x.txt").exists());
+        match &agent.messages()[2].blocks[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(*is_error);
+                assert!(content.contains("read-only mode"), "{content}");
+            }
+            other => panic!("unexpected block: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ask_mode_respects_allow_deny_always_and_forces_high_risk_reconfirm() {
+        use std::collections::VecDeque;
+
+        struct ScriptedConfirmUi {
+            decisions: VecDeque<ApprovalDecision>,
+            seen_requests: Vec<ApprovalRequest>,
+        }
+        impl Ui for ScriptedConfirmUi {
+            fn confirm_tool(&mut self, request: &ApprovalRequest) -> ApprovalDecision {
+                self.seen_requests.push(request.clone());
+                self.decisions
+                    .pop_front()
+                    .unwrap_or(ApprovalDecision::Deny(None))
+            }
+        }
+
+        let ws = temp_workspace("agent-ask");
+        let mut cfg = settings();
+        cfg.approval = ApprovalMode::Ask;
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "write".into(),
+                input: json!({"path": "a.txt", "content": "one"}),
+            }],
+            vec![ContentBlock::ToolUse {
+                id: "c2".into(),
+                name: "write".into(),
+                input: json!({"path": "b.txt", "content": "two"}),
+            }],
+            vec![ContentBlock::ToolUse {
+                id: "c3".into(),
+                name: "write".into(),
+                input: json!({"path": "../outside.txt", "content": "bad"}),
+            }],
+            vec![ContentBlock::text("done")],
+        ]));
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::builtin(false),
+            cfg,
+            ToolContext::new(ws.path(), false),
+        );
+        let mut ui = ScriptedConfirmUi {
+            decisions: VecDeque::from([
+                ApprovalDecision::AllowToolForSession,
+                ApprovalDecision::Deny(None),
+            ]),
+            seen_requests: Vec::new(),
+        };
+
+        agent.run_turn("write files", &mut ui).unwrap();
+        assert!(ws.path().join("a.txt").exists());
+        assert!(ws.path().join("b.txt").exists());
+        assert!(!ws.path().parent().unwrap().join("outside.txt").exists());
+        // c2 skipped confirm because of AllowToolForSession; c3 forced confirm due to high_risk.
+        assert_eq!(ui.seen_requests.len(), 2);
+        assert!(!ui.seen_requests[0].high_risk);
+        assert!(ui.seen_requests[1].high_risk);
+    }
+
+    #[test]
+    fn undo_reverts_write_and_edit_and_rejects_external_modification() {
+        let ws = temp_workspace("agent-undo");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "write".into(),
+                input: json!({"path": "u.txt", "content": "v1\n"}),
+            }],
+            vec![ContentBlock::ToolUse {
+                id: "c2".into(),
+                name: "edit".into(),
+                input: json!({"path": "u.txt", "old_string": "v1", "new_string": "v2"}),
+            }],
+            vec![ContentBlock::text("done")],
+        ]));
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::builtin(false),
+            settings(),
+            ToolContext::new(ws.path(), false),
+        );
+        agent
+            .run_turn("create and edit u.txt", &mut QuietUi)
+            .unwrap();
+        assert_eq!(agent.undo_count(), 2);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("u.txt")).unwrap(),
+            "v2\n"
+        );
+
+        // External edit must block /undo.
+        std::fs::write(ws.path().join("u.txt"), "external\n").unwrap();
+        let err = agent.undo_last_edit().unwrap_err().to_string();
+        assert!(err.contains("modified externally"), "{err}");
+
+        // Restore expected content so both undo steps succeed cleanly.
+        std::fs::write(ws.path().join("u.txt"), "v2\n").unwrap();
+        agent.undo_last_edit().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("u.txt")).unwrap(),
+            "v1\n"
+        );
+        agent.undo_last_edit().unwrap();
+        assert!(!ws.path().join("u.txt").exists());
+    }
+
+    #[test]
+    fn transient_http_error_retries_and_succeeds() {
+        struct FlakyProvider {
+            calls: std::sync::Mutex<usize>,
+        }
+        impl Provider for FlakyProvider {
+            fn name(&self) -> &str {
+                "flaky"
+            }
+            fn stream(
+                &self,
+                _request: &ChatRequest<'_>,
+                sink: &mut dyn FnMut(StreamEvent) -> bool,
+            ) -> Result<StreamOutcome> {
+                let mut n = self.calls.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    return Err(Error::TransientHttp {
+                        message: "429 Too Many Requests".into(),
+                        retry_after: Some(Duration::from_millis(10)),
+                    });
+                }
+                sink(StreamEvent::Text("recovered".into()));
+                Ok(StreamOutcome {
+                    blocks: vec![ContentBlock::text("recovered")],
+                    stop_reason: "stop".into(),
+                    usage: Usage::default(),
+                })
+            }
+        }
+
+        let ws = temp_workspace("agent-retry");
+        let mut agent = Agent::new(
+            Arc::new(FlakyProvider {
+                calls: std::sync::Mutex::new(0),
+            }),
+            ToolRegistry::builtin(false),
+            settings(),
+            ToolContext::new(ws.path(), false),
+        );
+        let report = agent.run_turn("hi", &mut QuietUi).unwrap();
+        assert_eq!(report.text, "recovered");
+    }
+
+    #[test]
+    fn ctrl_c_cancels_running_bash_tool_and_rolls_back() {
+        let ws = temp_workspace("agent-cancel-bash");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: json!({"command": "sleep 30", "timeout_ms": 20000}),
+            }],
+            vec![ContentBlock::text("unreachable")],
+        ]));
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::builtin(true),
+            settings(),
+            ToolContext::new(ws.path(), true),
+        );
+        let cancel = agent.cancel_handle();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let err = agent.run_turn("sleep", &mut QuietUi).unwrap_err();
+        canceller.join().unwrap();
+
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(agent.messages().is_empty());
     }
 }

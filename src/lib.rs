@@ -13,9 +13,11 @@
 //! The binary is intentionally thin; everything testable lives here.
 
 pub mod agent;
+pub mod approval;
 pub mod config;
 pub mod context;
 pub mod conventions;
+pub mod diff;
 pub mod error;
 pub mod interactive;
 pub mod model;
@@ -25,12 +27,13 @@ pub mod tools;
 pub mod ui;
 
 pub use agent::{Agent, AgentSettings, CompactionReport, TurnReport};
+pub use approval::{ApprovalDecision, ApprovalMode, ApprovalRequest};
 pub use config::Config;
 pub use context::ContextStats;
 pub use conventions::ConventionFile;
 pub use error::{Error, Result};
 pub use model::{ContentBlock, Message, Role, Usage};
 pub use provider::{ChatRequest, Provider, StreamEvent, StreamOutcome, ToolSpec};
-pub use session::Session;
+pub use session::{Session, SessionSummary};
 pub use tools::{Tool, ToolContext, ToolOutcome, ToolRegistry};
 pub use ui::{PlainUi, StreamUi, Style, Ui};
