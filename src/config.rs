@@ -42,7 +42,7 @@ pub struct Config {
     pub max_steps: usize,
     /// Idle/read timeout for one HTTP exchange, in seconds.
     pub timeout_secs: u64,
-    /// Enable the `bash` tool. Disable for read-only review sessions.
+    /// Enable the `bash` tool. Disabling this only drops `bash`; file tools (`write`/`edit`) remain available.
     pub allow_shell: bool,
     /// Proxy URL. `None` uses the environment (`HTTP(S)_PROXY`), an empty
     /// string or "none" disables proxying entirely.
@@ -68,10 +68,31 @@ impl Default for Config {
     }
 }
 
+#[derive(Deserialize)]
+struct PartialConfig {
+    provider: Option<String>,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    system_prompt: Option<String>,
+    max_tokens: Option<u32>,
+    temperature: Option<f64>,
+    max_steps: Option<usize>,
+    timeout_secs: Option<u64>,
+    allow_shell: Option<bool>,
+    proxy: Option<String>,
+}
+
 impl Config {
     /// Load defaults, then the config file at `$RPI_CONFIG` or
     /// `~/.rpi/config.json` (missing file is fine), then environment overrides.
     pub fn load() -> Result<Self> {
+        Config::load_with_cli(None, None)
+    }
+
+    /// Load configuration with CLI `--provider` and `--model` overrides applied
+    /// before resolving provider-specific API key fallbacks.
+    pub fn load_with_cli(provider: Option<&str>, model: Option<&str>) -> Result<Self> {
         let mut config = Config::default();
         if let Some(path) = config_file_path() {
             // A default config file is optional; only an unreadable file that
@@ -80,73 +101,128 @@ impl Config {
                 config.merge_file(&path)?;
             }
         }
-        config.apply_env()?;
+        config.apply_env_with(|k| std::env::var(k).ok())?;
+        if let Some(provider) = provider {
+            config.provider = provider.to_string();
+        }
+        if let Some(model) = model {
+            config.model = model.to_string();
+        }
+        config.apply_provider_key_fallback_with(|k| std::env::var(k).ok());
         Ok(config)
     }
 
-    /// Merge a JSON config file over the current values.
+    /// Merge a JSON config file over the current values, preserving fields
+    /// omitted from the file.
     pub fn merge_file(&mut self, path: &Path) -> Result<()> {
         let text = fs::read_to_string(path).map_err(|e| {
             Error::Config(format!("cannot read config file {}: {e}", path.display()))
         })?;
-        let parsed: Config = serde_json::from_str(&text)
+        let parsed: PartialConfig = serde_json::from_str(&text)
             .map_err(|e| Error::Config(format!("invalid config file {}: {e}", path.display())))?;
-        *self = parsed;
+        if let Some(v) = parsed.provider {
+            self.provider = v;
+        }
+        if let Some(v) = parsed.model {
+            self.model = v;
+        }
+        if let Some(v) = parsed.base_url {
+            self.base_url = Some(v);
+        }
+        if let Some(v) = parsed.api_key {
+            self.api_key = Some(v);
+        }
+        if let Some(v) = parsed.system_prompt {
+            self.system_prompt = Some(v);
+        }
+        if let Some(v) = parsed.max_tokens {
+            self.max_tokens = v;
+        }
+        if let Some(v) = parsed.temperature {
+            self.temperature = v;
+        }
+        if let Some(v) = parsed.max_steps {
+            self.max_steps = v;
+        }
+        if let Some(v) = parsed.timeout_secs {
+            self.timeout_secs = v;
+        }
+        if let Some(v) = parsed.allow_shell {
+            self.allow_shell = v;
+        }
+        if let Some(v) = parsed.proxy {
+            self.proxy = Some(v);
+        }
         Ok(())
     }
 
-    /// Apply `RPI_*` environment overrides.
+    /// Apply `RPI_*` environment overrides and provider key fallbacks.
     pub fn apply_env(&mut self) -> Result<()> {
-        if let Some(v) = env_nonempty("RPI_PROVIDER") {
+        self.apply_env_with(|k| std::env::var(k).ok())?;
+        self.apply_provider_key_fallback_with(|k| std::env::var(k).ok());
+        Ok(())
+    }
+
+    /// Apply `RPI_*` overrides using a custom lookup function (without key fallbacks).
+    pub(crate) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        let nonempty = |key: &str| get(key).filter(|v| !v.trim().is_empty());
+
+        if let Some(v) = nonempty("RPI_PROVIDER") {
             self.provider = v.to_ascii_lowercase();
         }
-        if let Some(v) = env_nonempty("RPI_MODEL") {
+        if let Some(v) = nonempty("RPI_MODEL") {
             self.model = v;
         }
-        if let Some(v) = env_nonempty("RPI_BASE_URL") {
+        if let Some(v) = nonempty("RPI_BASE_URL") {
             self.base_url = Some(v);
         }
-        if let Some(v) = env_nonempty("RPI_API_KEY") {
+        if let Some(v) = nonempty("RPI_API_KEY") {
             self.api_key = Some(v);
         }
-        if let Some(v) = env_nonempty("RPI_SYSTEM_PROMPT") {
+        if let Some(v) = nonempty("RPI_SYSTEM_PROMPT") {
             self.system_prompt = Some(v);
         }
-        if let Some(v) = env_nonempty("RPI_MAX_TOKENS") {
+        if let Some(v) = nonempty("RPI_MAX_TOKENS") {
             self.max_tokens = parse_env("RPI_MAX_TOKENS", &v)?;
         }
-        if let Some(v) = env_nonempty("RPI_TEMPERATURE") {
+        if let Some(v) = nonempty("RPI_TEMPERATURE") {
             self.temperature = parse_env("RPI_TEMPERATURE", &v)?;
         }
-        if let Some(v) = env_nonempty("RPI_MAX_STEPS") {
+        if let Some(v) = nonempty("RPI_MAX_STEPS") {
             self.max_steps = parse_env("RPI_MAX_STEPS", &v)?;
         }
-        if let Some(v) = env_nonempty("RPI_TIMEOUT_SECS") {
+        if let Some(v) = nonempty("RPI_TIMEOUT_SECS") {
             self.timeout_secs = parse_env("RPI_TIMEOUT_SECS", &v)?;
         }
-        if let Some(v) = env_nonempty("RPI_PROXY") {
-            self.proxy = Some(v);
+        // Preserve an explicit empty string (`RPI_PROXY=`) so it disables environment proxies.
+        if let Some(v) = get("RPI_PROXY") {
+            self.proxy = Some(v.trim().to_string());
         }
-        if let Some(v) = env_nonempty("RPI_ALLOW_SHELL") {
-            self.allow_shell =
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        if let Some(v) = nonempty("RPI_ALLOW_SHELL") {
+            self.allow_shell = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
         }
-        self.apply_provider_key_fallback();
         Ok(())
     }
 
     /// If no key was configured, borrow the conventional provider variable.
-    fn apply_provider_key_fallback(&mut self) {
+    pub(crate) fn apply_provider_key_fallback_with(
+        &mut self,
+        get: impl Fn(&str) -> Option<String>,
+    ) {
         if self.api_key.is_some() {
             return;
         }
-        let candidates: &[&str] = match self.provider.as_str() {
+        let provider = self.provider.trim().to_ascii_lowercase();
+        let candidates: &[&str] = match provider.as_str() {
             PROVIDER_ANTHROPIC => &["ANTHROPIC_API_KEY"],
             PROVIDER_MIMO => &["XIAOMI_TOKEN_PLAN_CN_API_KEY", "MIMO_API_KEY"],
             _ => &["OPENAI_API_KEY"],
         };
         for variable in candidates {
-            if let Some(value) = env_nonempty(variable) {
+            if let Some(value) = get(variable).filter(|v| !v.trim().is_empty()) {
                 self.api_key = Some(value);
                 return;
             }
@@ -207,14 +283,27 @@ impl Config {
 
     /// Whether proxying is disabled (empty or "none"/"off").
     pub fn proxy_disabled(&self) -> bool {
-        matches!(self.proxy.as_deref(), Some("") | Some("none") | Some("off"))
+        self.proxy.as_deref().is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "" | "none" | "off"
+            )
+        })
     }
 
     /// Single-line summary with the key masked.
     pub fn summary(&self) -> String {
         let key = match &self.api_key {
-            Some(k) if k.len() > 8 => format!("{}…{}", &k[..4], &k[k.len() - 4..]),
-            Some(_) => "set".to_string(),
+            Some(k) => {
+                let chars: Vec<char> = k.chars().collect();
+                if chars.len() > 8 {
+                    let prefix: String = chars[..4].iter().collect();
+                    let suffix: String = chars[chars.len() - 4..].iter().collect();
+                    format!("{prefix}…{suffix}")
+                } else {
+                    "set".to_string()
+                }
+            }
             None => "none".to_string(),
         };
         format!(
@@ -469,6 +558,68 @@ mod tests {
         let mut config = Config::default();
         let err = config.merge_file(&path).unwrap_err().to_string();
         assert!(err.contains("invalid config file"), "{err}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn apply_env_allows_empty_and_case_insensitive_proxy_disable() {
+        for raw in ["", "NONE", "Off", "  none  "] {
+            let mut config = Config::default();
+            config
+                .apply_env_with(|key| (key == "RPI_PROXY").then(|| raw.to_string()))
+                .unwrap();
+            assert!(config.proxy_disabled(), "failed for proxy={raw:?}");
+        }
+    }
+
+    #[test]
+    fn cli_provider_override_selects_matching_fallback_key() {
+        let lookup = |key: &str| match key {
+            "OPENAI_API_KEY" => Some("sk-o".to_string()),
+            "ANTHROPIC_API_KEY" => Some("sk-a".to_string()),
+            "XIAOMI_TOKEN_PLAN_CN_API_KEY" => Some("tp-x".to_string()),
+            _ => None,
+        };
+
+        let mut anthropic = Config::default();
+        anthropic.apply_env_with(lookup).unwrap();
+        anthropic.provider = "anthropic".to_string();
+        anthropic.apply_provider_key_fallback_with(lookup);
+        assert_eq!(anthropic.api_key.as_deref(), Some("sk-a"));
+
+        let mut mimo = Config::default();
+        mimo.apply_env_with(lookup).unwrap();
+        mimo.provider = "MiMo".to_string();
+        mimo.apply_provider_key_fallback_with(lookup);
+        assert_eq!(mimo.api_key.as_deref(), Some("tp-x"));
+    }
+
+    #[test]
+    fn summary_handles_non_ascii_keys_without_panicking() {
+        let config = Config {
+            api_key: Some("你的密钥在这里测试用".into()),
+            ..Config::default()
+        };
+        let summary = config.summary();
+        assert!(summary.contains("你的密钥…里测试用"), "{summary}");
+    }
+
+    #[test]
+    fn merge_file_preserves_existing_fields_not_in_json() {
+        let dir = std::env::temp_dir().join(format!("rpi-config-merge-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"model":"claude-x"}"#).unwrap();
+
+        let mut config = Config {
+            provider: "anthropic".to_string(),
+            max_tokens: 4096,
+            ..Config::default()
+        };
+        config.merge_file(&path).unwrap();
+        assert_eq!(config.provider, "anthropic");
+        assert_eq!(config.model, "claude-x");
+        assert_eq!(config.max_tokens, 4096);
         fs::remove_dir_all(&dir).ok();
     }
 }

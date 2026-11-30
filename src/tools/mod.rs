@@ -170,10 +170,12 @@ impl ToolRegistry {
                 "unknown tool '{name}'; available tools: {available}"
             ));
         };
-        match catch_unwind(AssertUnwindSafe(|| tool.run(args, ctx))) {
+        let mut outcome = match catch_unwind(AssertUnwindSafe(|| tool.run(args, ctx))) {
             Ok(outcome) => outcome,
             Err(_) => ToolOutcome::err(format!("tool '{name}' panicked and was stopped")),
-        }
+        };
+        outcome.content = clip_output(&outcome.content, MAX_TOOL_OUTPUT);
+        outcome
     }
 }
 
@@ -224,8 +226,15 @@ pub fn clip_output(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
-    let head = max_bytes * 6 / 10;
-    let tail = max_bytes - head;
+    // Reserve space for the omission marker when the budget allows so the
+    // returned string stays within `max_bytes` and `clip_output` is idempotent.
+    let budget = if max_bytes > 64 {
+        max_bytes - 48
+    } else {
+        max_bytes
+    };
+    let head = budget * 6 / 10;
+    let tail = budget - head;
     let mut head_end = head;
     while head_end > 0 && !text.is_char_boundary(head_end) {
         head_end -= 1;
@@ -252,11 +261,7 @@ pub(crate) fn object_schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
-/// Read a file as text, rejecting binary payloads and oversized files.
-pub(crate) fn read_text_file(
-    path: &Path,
-    max_bytes: u64,
-) -> std::result::Result<String, ToolOutcome> {
+fn read_file_bytes(path: &Path, max_bytes: u64) -> std::result::Result<Vec<u8>, ToolOutcome> {
     let metadata = std::fs::metadata(path)
         .map_err(|e| ToolOutcome::err(format!("cannot stat {}: {e}", path.display())))?;
     if metadata.is_dir() {
@@ -280,7 +285,30 @@ pub(crate) fn read_text_file(
             path.display()
         )));
     }
+    Ok(bytes)
+}
+
+/// Read a file as text, rejecting binary payloads and oversized files.
+pub(crate) fn read_text_file(
+    path: &Path,
+    max_bytes: u64,
+) -> std::result::Result<String, ToolOutcome> {
+    let bytes = read_file_bytes(path, max_bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read a file requiring strict UTF-8 so edits never corrupt non-UTF-8 text.
+pub(crate) fn read_utf8_file(
+    path: &Path,
+    max_bytes: u64,
+) -> std::result::Result<String, ToolOutcome> {
+    let bytes = read_file_bytes(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| {
+        ToolOutcome::err(format!(
+            "{} is not valid UTF-8; refusing to edit lossily",
+            path.display()
+        ))
+    })
 }
 
 /// Heuristic: a NUL byte in the first 8 KiB means "not text".
@@ -389,5 +417,38 @@ mod tests {
         let outcome = registry.run("boom", &json!({}), &ToolContext::new("/tmp", false));
         assert!(outcome.is_error);
         assert!(outcome.content.contains("panicked"));
+    }
+
+    #[test]
+    fn clip_output_is_idempotent_and_within_limit() {
+        let text = "x".repeat(500);
+        let once = clip_output(&text, 200);
+        assert!(once.len() <= 200, "len={}", once.len());
+        assert_eq!(clip_output(&once, 200), once);
+    }
+
+    #[test]
+    fn registry_clips_oversized_tool_output() {
+        struct Huge;
+        impl Tool for Huge {
+            fn name(&self) -> &'static str {
+                "huge"
+            }
+            fn description(&self) -> &'static str {
+                "emits lots of text"
+            }
+            fn schema(&self) -> Value {
+                object_schema(json!({}), &[])
+            }
+            fn run(&self, _args: &Value, _ctx: &ToolContext) -> ToolOutcome {
+                ToolOutcome::ok("z".repeat(MAX_TOOL_OUTPUT * 3))
+            }
+        }
+        let mut registry = ToolRegistry::builtin(false);
+        registry.push(Box::new(Huge));
+        let outcome = registry.run("huge", &json!({}), &ToolContext::new("/tmp", false));
+        assert!(!outcome.is_error);
+        assert!(outcome.content.len() <= MAX_TOOL_OUTPUT);
+        assert!(outcome.content.contains("bytes omitted"));
     }
 }

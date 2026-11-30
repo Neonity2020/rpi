@@ -155,7 +155,9 @@ Safety properties worth knowing:
 - tool output is clipped head-and-tail (32 KiB) before it reaches the model;
 - `bash` output is drained concurrently (no pipe deadlock) and the process is
   killed at the deadline. Descendants of the shell are not reaped;
-- `allow_shell: false` removes the `bash` tool from the schema entirely.
+- `allow_shell: false` removes the `bash` tool from the schema entirely (file
+  `write`/`edit` tools remain available; `read`/`write`/`edit` operate with the
+  user's normal filesystem permissions and are not confined to `cwd`).
 
 ## How it works
 
@@ -187,7 +189,7 @@ subagents, multi-provider failover, tool-call cancellation mid-flight.
 ## Development
 
 ```bash
-cargo test                 # 71 tests: unit + loopback HTTP end-to-end
+cargo test                 # unit + loopback HTTP end-to-end tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ./scripts/smoke.sh         # drive the real binary against scripts/mock_server.py

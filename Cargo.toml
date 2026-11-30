@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 description = "rpi - a small, readable AI coding agent CLI"
 license = "MIT"
-repository = "https://github.com/Neonity/rpi"
+repository = "https://github.com/Neonity2020/rpi"
 
 [lib]
 name = "rpi"

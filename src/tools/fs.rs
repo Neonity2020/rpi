@@ -5,8 +5,9 @@ use std::fs as stdfs;
 use serde_json::{Value, json};
 
 use super::{
-    DEFAULT_READ_LINES, MAX_READ_BYTES, Tool, ToolContext, ToolOutcome, object_schema,
-    optional_bool, optional_str, optional_u64, read_text_file, required_str,
+    DEFAULT_READ_LINES, MAX_READ_BYTES, MAX_TOOL_OUTPUT, Tool, ToolContext, ToolOutcome,
+    clip_output, object_schema, optional_bool, optional_str, optional_u64, read_text_file,
+    read_utf8_file, required_str,
 };
 
 /// Read a text file with line numbers.
@@ -77,7 +78,7 @@ impl Tool for ReadTool {
                 end - 1
             ));
         }
-        ToolOutcome::ok(out)
+        ToolOutcome::ok(clip_output(&out, MAX_TOOL_OUTPUT))
     }
 }
 
@@ -187,7 +188,7 @@ impl Tool for EditTool {
         let replace_all = optional_bool(args, "replace_all").unwrap_or(false);
 
         let path = ctx.resolve(&raw_path);
-        let text = match read_text_file(&path, MAX_READ_BYTES) {
+        let text = match read_utf8_file(&path, MAX_READ_BYTES) {
             Ok(text) => text,
             Err(outcome) => return outcome,
         };
@@ -289,7 +290,7 @@ impl Tool for LsTool {
         if total > limit {
             out.push_str(&format!("\n[showing {limit} of {total} entries]"));
         }
-        ToolOutcome::ok(out.trim_end().to_string())
+        ToolOutcome::ok(clip_output(out.trim_end(), MAX_TOOL_OUTPUT))
     }
 }
 
@@ -403,5 +404,45 @@ mod tests {
         );
         assert!(!outcome.is_error, "{}", outcome.content);
         assert!(ws.path().join("deep/nested/file.rs").exists());
+    }
+
+    #[test]
+    fn read_clips_output_to_max_tool_output() {
+        let ws = temp_workspace("fs-read-clip");
+        let ctx = ToolContext::new(ws.path(), false);
+        let big = (0..1200)
+            .map(|i| format!("line {i:04}: {}\n", "a".repeat(60)))
+            .collect::<String>();
+        stdfs::write(ws.path().join("big.txt"), big).unwrap();
+
+        let outcome = ReadTool.run(&json!({"path": "big.txt"}), &ctx);
+        assert!(!outcome.is_error);
+        assert!(
+            outcome.content.len() <= MAX_TOOL_OUTPUT,
+            "len={}",
+            outcome.content.len()
+        );
+        assert!(outcome.content.contains("bytes omitted"));
+    }
+
+    #[test]
+    fn edit_rejects_non_utf8_files_without_corrupting_them() {
+        let ws = temp_workspace("fs-edit-nonutf8");
+        let ctx = ToolContext::new(ws.path(), false);
+        let original = vec![b'h', b'e', b'l', b'l', b'o', 0xff, 0xfe, b'\n'];
+        let path = ws.path().join("latin.txt");
+        stdfs::write(&path, &original).unwrap();
+
+        let outcome = EditTool.run(
+            &json!({"path": "latin.txt", "old_string": "hello", "new_string": "world"}),
+            &ctx,
+        );
+        assert!(outcome.is_error);
+        assert!(
+            outcome.content.contains("not valid UTF-8"),
+            "{}",
+            outcome.content
+        );
+        assert_eq!(stdfs::read(&path).unwrap(), original);
     }
 }

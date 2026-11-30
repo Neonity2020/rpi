@@ -127,6 +127,9 @@ impl StreamUi {
 
 impl Ui for StreamUi {
     fn on_text(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
         self.end_thinking();
         print!("{chunk}");
         let _ = std::io::stdout().flush();
@@ -184,22 +187,33 @@ impl Ui for StreamUi {
 /// Non-interactive renderer: assistant text on stdout, activity on stderr.
 pub struct PlainUi {
     style: Style,
+    line_open: bool,
 }
 
 impl PlainUi {
     pub fn new(style: Style) -> Self {
-        PlainUi { style }
+        PlainUi {
+            style,
+            line_open: false,
+        }
     }
 }
 
 impl Ui for PlainUi {
     fn on_text(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
         print!("{chunk}");
         let _ = std::io::stdout().flush();
+        self.line_open = !chunk.ends_with('\n');
     }
 
     fn on_assistant_end(&mut self) {
-        println!();
+        if self.line_open {
+            println!();
+            self.line_open = false;
+        }
     }
 
     fn on_tool_start(&mut self, name: &str, input: &Value) {
@@ -284,5 +298,27 @@ mod tests {
     fn summary_reports_extra_lines() {
         let outcome = ToolOutcome::ok("first\nsecond\nthird");
         assert!(outcome.summary(50).contains("+2 lines"));
+    }
+
+    #[test]
+    fn plain_ui_tracks_open_lines_across_turns() {
+        let mut ui = PlainUi::new(Style::plain());
+        assert!(!ui.line_open);
+
+        // Tool-only turn with no text must leave no dangling open line.
+        ui.on_assistant_end();
+        assert!(!ui.line_open);
+
+        ui.on_text("");
+        assert!(!ui.line_open);
+
+        ui.on_text("hi");
+        assert!(ui.line_open);
+
+        ui.on_assistant_end();
+        assert!(!ui.line_open);
+
+        ui.on_text("hi\n");
+        assert!(!ui.line_open);
     }
 }

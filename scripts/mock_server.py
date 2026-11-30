@@ -155,14 +155,14 @@ class Handler(BaseHTTPRequestHandler):
             }
         ]
         if has_tool_result(payload):
+            events.append(
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                }
+            )
             for piece in ("The fixture file says ", "hello from the mock provider."):
-                events.append(
-                    {
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": {"type": "text", "text": ""},
-                    }
-                )
                 events.append(
                     {
                         "type": "content_block_delta",

@@ -190,9 +190,10 @@ impl Agent {
                     StreamEvent::Thinking(text) => ui.on_thinking(&text),
                     StreamEvent::ToolUseStart { .. } | StreamEvent::ToolUseArgs { .. } => {}
                 };
-                self.provider.stream(&request, &mut sink)?
+                let result = self.provider.stream(&request, &mut sink);
+                ui.on_assistant_end();
+                result?
             };
-            ui.on_assistant_end();
             self.usage.add(outcome.usage);
 
             let calls: Vec<(String, String, Value)> = outcome

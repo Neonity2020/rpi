@@ -31,12 +31,14 @@ pub struct AnthropicProvider {
 }
 
 enum BlockAcc {
+    Empty,
     Text(String),
     Thinking(String),
     ToolUse {
         id: String,
         name: String,
         json: String,
+        seed_input: Option<Value>,
     },
 }
 
@@ -123,41 +125,64 @@ impl AnthropicProvider {
                 "content_block_start" => {
                     let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let block = value.get("content_block").cloned().unwrap_or(Value::Null);
-                    let acc = match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                        "tool_use" => BlockAcc::ToolUse {
-                            id: block
+                    while blocks.len() <= index {
+                        blocks.push(BlockAcc::Empty);
+                    }
+                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "tool_use" => {
+                            let id = block
                                 .get("id")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
-                                .to_string(),
-                            name: block
+                                .to_string();
+                            let name = block
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
-                                .to_string(),
-                            json: String::new(),
-                        },
-                        "thinking" => BlockAcc::Thinking(String::new()),
+                                .to_string();
+                            let seed_input = block
+                                .get("input")
+                                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                                .cloned();
+                            sink(StreamEvent::ToolUseStart {
+                                index,
+                                id: id.clone(),
+                                name: name.clone(),
+                            });
+                            blocks[index] = BlockAcc::ToolUse {
+                                id,
+                                name,
+                                json: String::new(),
+                                seed_input,
+                            };
+                        }
+                        "thinking" => {
+                            let seed = block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if !seed.is_empty() {
+                                sink(StreamEvent::Thinking(seed.to_string()));
+                            }
+                            match &mut blocks[index] {
+                                BlockAcc::Thinking(existing) => existing.push_str(seed),
+                                slot => *slot = BlockAcc::Thinking(seed.to_string()),
+                            }
+                        }
                         _ => {
                             let seed = block
                                 .get("text")
                                 .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
+                                .unwrap_or_default();
                             if !seed.is_empty() {
-                                sink(StreamEvent::Text(seed.clone()));
+                                sink(StreamEvent::Text(seed.to_string()));
                             }
-                            BlockAcc::Text(seed)
+                            match &mut blocks[index] {
+                                BlockAcc::Text(existing) => existing.push_str(seed),
+                                slot => *slot = BlockAcc::Text(seed.to_string()),
+                            }
                         }
-                    };
-                    if let BlockAcc::ToolUse { id, name, .. } = &acc {
-                        sink(StreamEvent::ToolUseStart {
-                            index,
-                            id: id.clone(),
-                            name: name.clone(),
-                        });
                     }
-                    set_block(&mut blocks, index, acc);
                 }
                 "content_block_delta" => {
                     let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -231,17 +256,36 @@ impl AnthropicProvider {
         }
 
         let mut out = Vec::new();
-        for block in blocks {
+        for (index, block) in blocks.into_iter().enumerate() {
             match block {
                 BlockAcc::Text(text) if !text.is_empty() => out.push(ContentBlock::Text { text }),
                 BlockAcc::Thinking(text) if !text.is_empty() => {
                     out.push(ContentBlock::Thinking { text });
                 }
-                BlockAcc::ToolUse { id, name, json } => out.push(ContentBlock::ToolUse {
+                BlockAcc::ToolUse {
                     id,
                     name,
-                    input: parse_tool_input(&json),
-                }),
+                    json,
+                    seed_input,
+                } => {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let input = if json.trim().is_empty() {
+                        seed_input.unwrap_or_else(|| json!({}))
+                    } else {
+                        parse_tool_input(&json)
+                    };
+                    out.push(ContentBlock::ToolUse {
+                        id: if id.is_empty() {
+                            format!("toolu_{index}")
+                        } else {
+                            id
+                        },
+                        name,
+                        input,
+                    });
+                }
                 _ => {}
             }
         }
@@ -299,6 +343,7 @@ impl AnthropicProvider {
                 "thinking" => {
                     if let Some(text) = block.get("thinking").and_then(Value::as_str) {
                         if !text.is_empty() {
+                            sink(StreamEvent::Thinking(text.to_string()));
                             blocks.push(ContentBlock::Thinking {
                                 text: text.to_string(),
                             });
@@ -395,13 +440,6 @@ impl Provider for AnthropicProvider {
             self.consume_full(&body, sink)
         }
     }
-}
-
-fn set_block(blocks: &mut Vec<BlockAcc>, index: usize, block: BlockAcc) {
-    while blocks.len() <= index {
-        blocks.push(BlockAcc::Text(String::new()));
-    }
-    blocks[index] = block;
 }
 
 fn push_text(blocks: &mut Vec<BlockAcc>, index: usize, chunk: &str) {
@@ -590,5 +628,92 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("Overloaded"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_content_block_start_preserves_accumulated_text() {
+        let provider = AnthropicProvider {
+            url: String::new(),
+            api_key: None,
+            agent: crate::provider::offline_agent(),
+        };
+        let stream = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello \"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let outcome = provider
+            .consume_stream(
+                std::io::Cursor::new(stream.as_bytes().to_vec()),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(outcome.blocks, vec![ContentBlock::text("hello world")]);
+    }
+
+    #[test]
+    fn stream_uses_inline_tool_input_when_no_json_deltas() {
+        let provider = AnthropicProvider {
+            url: String::new(),
+            api_key: None,
+            agent: crate::provider::offline_agent(),
+        };
+        let stream = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\",\"input\":{\"path\":\"a.txt\"}}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let outcome = provider
+            .consume_stream(
+                std::io::Cursor::new(stream.as_bytes().to_vec()),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            outcome.blocks,
+            vec![ContentBlock::ToolUse {
+                id: "tu_1".into(),
+                name: "read".into(),
+                input: json!({"path": "a.txt"}),
+            }]
+        );
+    }
+
+    #[test]
+    fn consume_full_parses_text_thinking_and_tool_use() {
+        let provider = AnthropicProvider {
+            url: String::new(),
+            api_key: None,
+            agent: crate::provider::offline_agent(),
+        };
+        let body = json!({
+            "content": [
+                {"type": "thinking", "thinking": "step 1"},
+                {"type": "text", "text": "reading"},
+                {"type": "tool_use", "id": "tu_2", "name": "ls", "input": {"path": "."}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 6}
+        })
+        .to_string();
+        let mut events = Vec::new();
+        let outcome = provider
+            .consume_full(&body, &mut |e| events.push(e))
+            .unwrap();
+        assert_eq!(outcome.stop_reason, "tool_use");
+        assert_eq!(outcome.usage.input_tokens, 10);
+        assert_eq!(outcome.usage.output_tokens, 6);
+        assert_eq!(outcome.blocks.len(), 3);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Thinking(t) if t == "step 1"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Text(t) if t == "reading"))
+        );
     }
 }

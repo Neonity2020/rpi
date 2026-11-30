@@ -71,6 +71,7 @@ echo "== openai wire format =="
 answer=$(run -p "read hello.txt and tell me what it says" 2>"$tmp/stderr.txt")
 printf '%s\n' "$answer"
 sed -n '1,10p' "$tmp/stderr.txt"
+[[ "$(printf '%s\n' "$answer" | head -n 1)" != "" ]] || { echo "FAIL: unexpected leading blank line on stdout" >&2; exit 1; }
 grep -q "hello from the mock provider" <<<"$answer" || { echo "FAIL: unexpected answer" >&2; exit 1; }
 grep -q "\[tool\] read" "$tmp/stderr.txt" || { echo "FAIL: tool was not invoked" >&2; exit 1; }
 echo "ok"
@@ -79,6 +80,11 @@ echo "== anthropic wire format =="
 answer=$(RPI_PROVIDER=anthropic RPI_MODEL=mock-claude run -p "read hello.txt" 2>"$tmp/stderr2.txt")
 grep -q "hello from the mock provider" <<<"$answer" || { echo "FAIL: anthropic answer" >&2; exit 1; }
 check_last_request 'path == "/v1/messages" and payload["model"] == "mock-claude"'
+latest_session=$(ls -t "$tmp/home/.rpi/sessions"/*/*.jsonl | head -n 1)
+grep -q "The fixture file says hello from the mock provider." "$latest_session" || {
+  echo "FAIL: anthropic transcript truncated in $latest_session" >&2
+  exit 1
+}
 echo "ok"
 
 echo "== session persistence + resume =="
@@ -98,7 +104,7 @@ RPI_API_KEY=from-dotenv
 EOF
 answer=$(
   cd "$tmp/work" && env -u RPI_BASE_URL -u RPI_API_KEY -u RPI_MODEL -u RPI_PROVIDER \
-    -u XIAOMI_TOKEN_PLAN_CN_API_KEY -u MIMO_API_KEY -u OPENAI_API_KEY \
+    -u XIAOMI_TOKEN_PLAN_CN_API_KEY -u MIMO_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
     HOME="$tmp/home" "$bin" -p "read hello.txt" 2>"$tmp/stderr4.txt"
 )
 grep -q "hello from the mock provider" <<<"$answer" || { echo "FAIL: .env run" >&2; cat "$tmp/stderr4.txt" >&2; exit 1; }
@@ -107,7 +113,9 @@ echo "ok"
 
 echo "== real environment wins over .env =="
 answer=$(
-  cd "$tmp/work" && RPI_MODEL=shell-model HOME="$tmp/home" "$bin" -p "read hello.txt" 2>/dev/null
+  cd "$tmp/work" && env -u RPI_BASE_URL -u RPI_API_KEY -u RPI_PROVIDER \
+    -u XIAOMI_TOKEN_PLAN_CN_API_KEY -u MIMO_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
+    RPI_MODEL=shell-model HOME="$tmp/home" "$bin" -p "read hello.txt" 2>/dev/null
 )
 grep -q "hello from the mock provider" <<<"$answer" || { echo "FAIL: precedence run" >&2; exit 1; }
 check_last_request 'payload["model"] == "shell-model"'
@@ -122,6 +130,7 @@ RPI_API_KEY=alt-env-key
 EOF
 answer=$(
   cd "$tmp/work" && env -u RPI_BASE_URL -u RPI_API_KEY -u RPI_MODEL -u RPI_PROVIDER \
+    -u XIAOMI_TOKEN_PLAN_CN_API_KEY -u MIMO_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY \
     HOME="$tmp/home" "$bin" --env-file "$tmp/other.env" -p "read hello.txt" 2>"$tmp/stderr5.txt"
 )
 grep -q "hello from the mock provider" <<<"$answer" || { echo "FAIL: --env-file run" >&2; cat "$tmp/stderr5.txt" >&2; exit 1; }

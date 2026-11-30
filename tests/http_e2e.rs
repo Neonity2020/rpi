@@ -331,9 +331,23 @@ fn anthropic_wire_format_drives_a_tool_call() {
 #[test]
 fn http_error_bodies_surface_to_the_user() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).expect("blocking");
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -370,8 +384,8 @@ fn http_error_bodies_surface_to_the_user() {
         .run_turn("hi", &mut PlainUi::new(Style::plain()))
         .expect_err("404 must fail the turn")
         .to_string();
-    handle.join().expect("server thread");
     assert!(error.contains("404"), "{error}");
     assert!(error.contains("invalid model name"), "{error}");
     assert!(error.contains("check base_url"), "{error}");
+    handle.join().expect("server thread");
 }

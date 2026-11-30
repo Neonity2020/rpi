@@ -51,20 +51,28 @@ fn run() -> Result<()> {
         }
     }
 
+    let prompt = cli.prompt.join(" ");
+    let interactive_mode = prompt.trim().is_empty() && !cli.print;
+    if !interactive_mode && prompt.trim().is_empty() {
+        return Err(Error::Config(
+            "no prompt provided; pass text after -p or run rpi without arguments for interactive mode"
+                .to_string(),
+        ));
+    }
+
     let cwd = std::env::current_dir()?;
-    let mut config = Config::load()?;
-    if let Some(model) = cli.model.clone() {
-        config.model = model;
-    }
-    if let Some(provider) = cli.provider.clone() {
-        config.provider = provider;
-    }
+    let mut config = Config::load_with_cli(cli.provider.as_deref(), cli.model.as_deref())?;
     config.validate()?;
 
     if config.api_key.is_none() {
+        let env_hint = match config.provider.as_str() {
+            config::PROVIDER_ANTHROPIC => "RPI_API_KEY or ANTHROPIC_API_KEY",
+            config::PROVIDER_MIMO => "RPI_API_KEY, XIAOMI_TOKEN_PLAN_CN_API_KEY, or MIMO_API_KEY",
+            _ => "RPI_API_KEY or OPENAI_API_KEY",
+        };
         eprintln!(
             "rpi: no API key configured; sending unauthenticated requests to {} \
-             (fine for local servers, otherwise set RPI_API_KEY or ANTHROPIC_API_KEY/OPENAI_API_KEY)",
+             (fine for local servers, otherwise set {env_hint})",
             config.effective_base_url()
         );
     }
@@ -75,22 +83,19 @@ fn run() -> Result<()> {
     let context = ToolContext::new(&cwd, config.allow_shell);
     let mut agent = Agent::new(provider, tools, settings, context);
 
-    let (mut session, mut persisted) = if cli.resume {
-        match Session::load_latest(&cwd)? {
-            Some((session, messages)) => {
-                let count = messages.len();
-                agent.set_messages(messages);
-                (session, count)
+    if interactive_mode {
+        let (mut session, mut persisted) = if cli.resume {
+            match Session::load_latest(&cwd)? {
+                Some((session, messages)) => {
+                    let count = messages.len();
+                    agent.set_messages(messages);
+                    (session, count)
+                }
+                None => (Session::create(&cwd, &config.model)?, 0),
             }
-            None => (Session::create(&cwd, &config.model)?, 0),
-        }
-    } else {
-        (Session::create(&cwd, &config.model)?, 0)
-    };
-
-    let prompt = cli.prompt.join(" ");
-    if prompt.trim().is_empty() && !cli.print {
-        // Interactive mode.
+        } else {
+            (Session::create(&cwd, &config.model)?, 0)
+        };
         let mut stream_ui = StreamUi::new(Style::detect(cli.no_color));
         return interactive::run(
             &mut agent,
@@ -101,17 +106,28 @@ fn run() -> Result<()> {
         );
     }
 
-    if prompt.trim().is_empty() {
-        return Err(Error::Config(
-            "no prompt provided; pass text after -p or run rpi without arguments for interactive mode"
-                .to_string(),
-        ));
-    }
+    // One-shot mode: answer on stdout, tool activity on stderr. Defer creating
+    // a new session file until the turn succeeds so failed calls do not leave
+    // empty transcripts that hijack `--resume`.
+    let existing_session = if cli.resume {
+        match Session::load_latest(&cwd)? {
+            Some((session, messages)) => {
+                agent.set_messages(messages);
+                Some(session)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
-    // One-shot mode: answer on stdout, tool activity on stderr.
     let mut plain_ui = PlainUi::new(Style::detect(cli.no_color));
     let snapshot = agent.messages().len();
     let report = agent.run_turn(&prompt, &mut plain_ui)?;
+    let session = match existing_session {
+        Some(session) => session,
+        None => Session::create(&cwd, &config.model)?,
+    };
     session.append_all(&agent.messages()[snapshot..])?;
     if report.text.trim().is_empty() {
         plain_ui.on_notice("(model returned no text)");
@@ -144,9 +160,26 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
                 break;
             }
             other if other.starts_with('-') && other.len() > 1 => {
-                return Err(Error::Config(format!(
-                    "unknown option '{other}' (see --help)"
-                )));
+                if let Some((flag, value)) = other.split_once('=') {
+                    let target = match flag {
+                        "-m" | "--model" => &mut cli.model,
+                        "--provider" => &mut cli.provider,
+                        "--env-file" => &mut cli.env_file,
+                        _ => {
+                            return Err(Error::Config(format!(
+                                "unknown option '{other}' (see --help)"
+                            )));
+                        }
+                    };
+                    if value.is_empty() {
+                        return Err(Error::Config(format!("option '{flag}' requires a value")));
+                    }
+                    *target = Some(value.to_string());
+                } else {
+                    return Err(Error::Config(format!(
+                        "unknown option '{other}' (see --help)"
+                    )));
+                }
             }
             other => cli.prompt.push(other.to_string()),
         }
@@ -193,6 +226,8 @@ CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
     RPI_MAX_STEPS     provider round-trips per turn, default 32
     RPI_TIMEOUT_SECS  HTTP read timeout, default 300
     RPI_ALLOW_SHELL   true/false, default true
+    RPI_PROXY         proxy URL; empty or 'none' disables environment proxies
+    RPI_SYSTEM_PROMPT override the built-in system prompt
     RPI_CONFIG        alternate config file path
 
     Fallback keys: OPENAI_API_KEY (openai), ANTHROPIC_API_KEY (anthropic),
@@ -216,5 +251,72 @@ EXAMPLES:
 
 SESSIONS:
     Transcripts are appended to ~/.rpi/sessions/<cwd-slug>/<timestamp>.jsonl.
-    Inside the REPL: /help, /model, /tools, /usage, /clear, /exit.
+    Inside the REPL: /help, /model, /tools, /session, /usage, /system, /config,
+    /clear, /exit.
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli> {
+        parse_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn parses_bare_prompt_and_flags() {
+        let cli = parse(&[
+            "-p",
+            "--resume",
+            "--no-color",
+            "--model",
+            "gpt-5",
+            "hello",
+            "world",
+        ])
+        .unwrap();
+        assert!(cli.print);
+        assert!(cli.resume);
+        assert!(cli.no_color);
+        assert_eq!(cli.model.as_deref(), Some("gpt-5"));
+        assert_eq!(cli.prompt, vec!["hello", "world"]);
+    }
+
+    #[test]
+    fn parses_equals_flag_syntax() {
+        let cli = parse(&[
+            "--model=claude-sonnet-4-5",
+            "--provider=anthropic",
+            "--env-file=/tmp/work.env",
+        ])
+        .unwrap();
+        assert_eq!(cli.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(cli.provider.as_deref(), Some("anthropic"));
+        assert_eq!(cli.env_file.as_deref(), Some("/tmp/work.env"));
+
+        let short = parse(&["-m=qwen3"]).unwrap();
+        assert_eq!(short.model.as_deref(), Some("qwen3"));
+    }
+
+    #[test]
+    fn double_dash_passes_flag_like_words_as_prompt() {
+        let cli = parse(&["--", "--not-a-flag", "-p"]).unwrap();
+        assert!(!cli.print);
+        assert_eq!(cli.prompt, vec!["--not-a-flag", "-p"]);
+    }
+
+    #[test]
+    fn rejects_unknown_flags_and_missing_values() {
+        let unknown = parse(&["--bogus"]).unwrap_err().to_string();
+        assert!(unknown.contains("unknown option '--bogus'"), "{unknown}");
+
+        let missing_space = parse(&["--model"]).unwrap_err().to_string();
+        assert!(
+            missing_space.contains("requires a value"),
+            "{missing_space}"
+        );
+
+        let missing_eq = parse(&["--provider="]).unwrap_err().to_string();
+        assert!(missing_eq.contains("requires a value"), "{missing_eq}");
+    }
+}

@@ -20,6 +20,7 @@ use crate::model::{ContentBlock, Message, Role, Usage};
 
 /// OpenAI-compatible chat provider.
 pub struct OpenAiProvider {
+    provider_name: String,
     url: String,
     api_key: Option<String>,
     agent: ureq::Agent,
@@ -38,6 +39,7 @@ impl OpenAiProvider {
     pub fn new(config: &Config) -> Result<Self> {
         let base = config.effective_base_url();
         Ok(OpenAiProvider {
+            provider_name: config.provider.clone(),
             include_stream_usage: base.contains("api.openai.com"),
             url: format!("{base}/chat/completions"),
             api_key: config.api_key.clone(),
@@ -112,13 +114,17 @@ impl OpenAiProvider {
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
-            for key in ["reasoning_content", "reasoning"] {
-                if let Some(chunk) = delta.get(key).and_then(Value::as_str) {
-                    if !chunk.is_empty() {
-                        thinking.push_str(chunk);
-                        sink(StreamEvent::Thinking(chunk.to_string()));
-                    }
-                }
+            if let Some(chunk) = ["reasoning_content", "reasoning"]
+                .into_iter()
+                .find_map(|key| {
+                    delta
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                thinking.push_str(chunk);
+                sink(StreamEvent::Thinking(chunk.to_string()));
             }
             if let Some(content) = delta.get("content") {
                 let chunk = content_text(content);
@@ -145,18 +151,19 @@ impl OpenAiProvider {
                     if let Some(function) = call.get("function") {
                         if let Some(name) = function.get("name").and_then(Value::as_str) {
                             if !name.is_empty() && name != slot.name {
-                                // Providers either send the name once or repeat the
-                                // full name; take the longest observation.
-                                if name.starts_with(slot.name.as_str()) {
-                                    let was_named = !slot.name.is_empty();
+                                let was_named = !slot.name.is_empty();
+                                // Providers either repeat the full name or send it incrementally.
+                                if !was_named || name.starts_with(slot.name.as_str()) {
                                     slot.name = name.to_string();
-                                    if !was_named {
-                                        sink(StreamEvent::ToolUseStart {
-                                            index,
-                                            id: slot.id.clone(),
-                                            name: slot.name.clone(),
-                                        });
-                                    }
+                                } else {
+                                    slot.name.push_str(name);
+                                }
+                                if !was_named {
+                                    sink(StreamEvent::ToolUseStart {
+                                        index,
+                                        id: slot.id.clone(),
+                                        name: slot.name.clone(),
+                                    });
                                 }
                             }
                         }
@@ -225,6 +232,7 @@ impl OpenAiProvider {
             .and_then(Value::as_str)
         {
             if !reasoning.is_empty() {
+                sink(StreamEvent::Thinking(reasoning.to_string()));
                 blocks.push(ContentBlock::Thinking {
                     text: reasoning.to_string(),
                 });
@@ -276,7 +284,7 @@ impl OpenAiProvider {
 
 impl Provider for OpenAiProvider {
     fn name(&self) -> &str {
-        "openai"
+        &self.provider_name
     }
 
     fn stream(
@@ -470,14 +478,19 @@ mod tests {
         assert!(messages_payload(&messages).is_empty());
     }
 
-    #[test]
-    fn full_response_is_parsed_with_tool_call() {
-        let provider = OpenAiProvider {
+    fn test_provider() -> OpenAiProvider {
+        OpenAiProvider {
+            provider_name: "openai".into(),
             url: String::new(),
             api_key: None,
             agent: crate::provider::offline_agent(),
             include_stream_usage: false,
-        };
+        }
+    }
+
+    #[test]
+    fn full_response_is_parsed_with_tool_call() {
+        let provider = test_provider();
         let body = json!({
             "choices": [{
                 "message": {
@@ -509,24 +522,14 @@ mod tests {
     #[test]
     fn empty_message_is_an_error() {
         let body = json!({"choices": [{"message": {"content": ""}}]}).to_string();
-        let provider = OpenAiProvider {
-            url: String::new(),
-            api_key: None,
-            agent: crate::provider::offline_agent(),
-            include_stream_usage: false,
-        };
+        let provider = test_provider();
         let err = provider.consume_full(&body, &mut |_| {}).unwrap_err();
         assert!(err.to_string().contains("empty message"), "{err}");
     }
 
     #[test]
     fn stream_assembles_split_tool_arguments() {
-        let provider = OpenAiProvider {
-            url: String::new(),
-            api_key: None,
-            agent: crate::provider::offline_agent(),
-            include_stream_usage: false,
-        };
+        let provider = test_provider();
         let chunks = [
             json!({"choices": [{"delta": {"content": "ok"}}]}),
             json!({"choices": [{"delta": {"tool_calls": [{
@@ -577,5 +580,89 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, StreamEvent::ToolUseStart { .. }))
         );
+    }
+
+    #[test]
+    fn stream_does_not_duplicate_dual_reasoning_fields() {
+        let provider = test_provider();
+        let stream = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"reasoning_content": "plan", "reasoning": "plan"}}]}),
+            json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}),
+        );
+        let mut thinking_events = Vec::new();
+        let outcome = provider
+            .consume_stream(std::io::Cursor::new(stream.into_bytes()), &mut |event| {
+                if let StreamEvent::Thinking(chunk) = event {
+                    thinking_events.push(chunk);
+                }
+            })
+            .unwrap();
+        assert_eq!(thinking_events, vec!["plan"]);
+        assert_eq!(
+            outcome.blocks,
+            vec![
+                ContentBlock::Thinking {
+                    text: "plan".into()
+                },
+                ContentBlock::text("done"),
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_assembles_incremental_tool_name_chunks() {
+        let provider = test_provider();
+        let stream = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "re"}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "ad", "arguments": "{\"path\":\"a.txt\"}"}}]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        );
+        let outcome = provider
+            .consume_stream(std::io::Cursor::new(stream.into_bytes()), &mut |_| {})
+            .unwrap();
+        assert_eq!(
+            outcome.blocks,
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "read".into(),
+                input: json!({"path": "a.txt"}),
+            }]
+        );
+    }
+
+    #[test]
+    fn consume_full_emits_thinking_event() {
+        let provider = test_provider();
+        let body = json!({
+            "choices": [{
+                "message": {"reasoning_content": "hmm", "content": "ok"},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let mut thoughts = Vec::new();
+        let outcome = provider
+            .consume_full(&body, &mut |event| {
+                if let StreamEvent::Thinking(t) = event {
+                    thoughts.push(t);
+                }
+            })
+            .unwrap();
+        assert_eq!(thoughts, vec!["hmm"]);
+        assert_eq!(outcome.blocks.len(), 2);
+    }
+
+    #[test]
+    fn mimo_provider_reports_mimo_name() {
+        let mut config = Config {
+            provider: "mimo".into(),
+            proxy: Some(String::new()),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        let provider = OpenAiProvider::new(&config).unwrap();
+        assert_eq!(provider.name(), "mimo");
     }
 }

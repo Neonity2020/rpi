@@ -139,7 +139,7 @@ impl Session {
         let Ok(entries) = fs::read_dir(dir) else {
             return Ok(None);
         };
-        let mut best: Option<(u128, PathBuf)> = None;
+        let mut best: Option<((u128, u64), PathBuf)> = None;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -150,17 +150,13 @@ impl Session {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
-            let stamp = stem
-                .split('-')
-                .next()
-                .and_then(|s| s.parse::<u128>().ok())
-                .unwrap_or(0);
+            let key = parse_session_key(&stem);
             let better = match &best {
-                Some((current, _)) => stamp > *current,
+                Some((current, _)) => key > *current,
                 None => true,
             };
             if better {
-                best = Some((stamp, path));
+                best = Some((key, path));
             }
         }
         let Some((_, path)) = best else {
@@ -237,6 +233,19 @@ pub fn slug(cwd: &Path) -> String {
     }
 }
 
+fn parse_session_key(stem: &str) -> (u128, u64) {
+    let mut parts = stem.splitn(2, '-');
+    let stamp = parts
+        .next()
+        .and_then(|s| s.parse::<u128>().ok())
+        .unwrap_or(0);
+    let suffix = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (stamp, suffix)
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -304,6 +313,32 @@ mod tests {
             .unwrap()
             .expect("latest");
         assert_eq!(latest.1.len(), 3);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn same_millisecond_sessions_prefer_highest_suffix() {
+        let dir = std::env::temp_dir().join(format!("rpi-session-ms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for (name, text) in [
+            ("1000.jsonl", "first"),
+            ("1000-1.jsonl", "second"),
+            ("1000-2.jsonl", "third"),
+        ] {
+            let line = format!(
+                "{{\"type\":\"message\",\"ts\":1000,\"message\":{{\"role\":\"user\",\"blocks\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n"
+            );
+            fs::write(dir.join(name), line).unwrap();
+        }
+
+        let (latest, messages) = Session::load_latest_in(&dir, &dir)
+            .unwrap()
+            .expect("latest");
+        assert_eq!(latest.id, "1000-2");
+        assert_eq!(messages[0].text(), "third");
 
         fs::remove_dir_all(&dir).ok();
     }

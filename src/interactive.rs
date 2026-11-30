@@ -124,10 +124,13 @@ fn run_prompt(
     let snapshot = agent.messages().len();
     match agent.run_turn(text, ui) {
         Ok(report) => {
-            if let Err(e) = session.append_all(&agent.messages()[*persisted..]) {
-                ui.on_notice(&format!("warning: session not saved: {e}"));
+            for message in &agent.messages()[*persisted..] {
+                if let Err(e) = session.append(message) {
+                    ui.on_notice(&format!("warning: session not saved: {e}"));
+                    break;
+                }
+                *persisted += 1;
             }
-            *persisted = agent.messages().len();
             ui.on_notice(&format!(
                 "· {} step{}, {} tool call{}, {} tokens, {}",
                 report.steps,
@@ -155,7 +158,7 @@ fn command(
     text: &str,
     agent: &mut Agent,
     session: &mut Session,
-    ui: &mut StreamUi,
+    ui: &mut dyn Ui,
     config: &Config,
     persisted: &mut usize,
 ) -> Result<bool> {
@@ -171,7 +174,10 @@ fn command(
         "/clear" => {
             let cwd = session.cwd.clone();
             agent.clear();
-            *session = Session::create(&cwd, agent.model())?;
+            *session = match session.path.parent() {
+                Some(dir) => Session::create_in(dir, &cwd, agent.model())?,
+                None => Session::create(&cwd, agent.model())?,
+            };
             *persisted = 0;
             ui.on_notice("conversation cleared; started a new session file");
         }
@@ -208,7 +214,9 @@ fn command(
             ui.on_notice(agent.system_prompt());
         }
         "/config" => {
-            ui.on_notice(&config.summary());
+            let mut effective = config.clone();
+            effective.model = agent.model().to_string();
+            ui.on_notice(&effective.summary());
             ui.on_notice(&format!(
                 "config file: {:?}",
                 crate::config::config_file_path()
@@ -237,3 +245,175 @@ prompting:
   Enter sends one message. Ctrl+C clears the current line, Ctrl+D exits.
   Single-line editor with history (~/.rpi/history.txt); use ↑/↓ to recall.
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::AgentSettings;
+    use crate::model::{ContentBlock, Message, Usage};
+    use crate::provider::{ChatRequest, Provider, StreamEvent, StreamOutcome};
+    use crate::tools::test_support::temp_workspace;
+    use crate::tools::{ToolContext, ToolRegistry};
+
+    struct DummyProvider;
+
+    impl Provider for DummyProvider {
+        fn name(&self) -> &str {
+            "dummy"
+        }
+
+        fn stream(
+            &self,
+            _request: &ChatRequest<'_>,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<StreamOutcome> {
+            Ok(StreamOutcome {
+                blocks: vec![ContentBlock::text("ok")],
+                stop_reason: "stop".into(),
+                usage: Usage::default(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingUi {
+        notices: Vec<String>,
+    }
+
+    impl Ui for RecordingUi {
+        fn on_notice(&mut self, message: &str) {
+            self.notices.push(message.to_string());
+        }
+    }
+
+    #[test]
+    fn slash_commands_update_state_and_reflect_live_model() {
+        let ws = temp_workspace("interactive");
+        let sessions_dir = ws.path().join("sessions");
+        let config = Config {
+            model: "initial-model".into(),
+            ..Config::default()
+        };
+        let settings = AgentSettings::from_config(&config, ws.path());
+        let mut agent = Agent::new(
+            Box::new(DummyProvider),
+            ToolRegistry::builtin(false),
+            settings,
+            ToolContext::new(ws.path(), false),
+        );
+        agent.set_messages(vec![Message::user("hello")]);
+        let mut session = Session::create_in(&sessions_dir, ws.path(), &config.model).unwrap();
+        let initial_id = session.id.clone();
+        let mut persisted = 1usize;
+        let mut ui = RecordingUi::default();
+
+        assert!(
+            command(
+                "/model next-model",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert_eq!(agent.model(), "next-model");
+
+        assert!(
+            command(
+                "/config",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(
+            ui.notices.iter().any(|n| n.contains("model=next-model")),
+            "{:?}",
+            ui.notices
+        );
+
+        assert!(
+            command(
+                "/tools",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(ui.notices.last().unwrap().contains("read"));
+
+        assert!(
+            command(
+                "/session",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(ui.notices.last().unwrap().contains("messages: 1"));
+
+        assert!(
+            command(
+                "/usage",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(ui.notices.last().unwrap().contains("1 messages"));
+
+        assert!(
+            command(
+                "/bogus",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert!(ui.notices.last().unwrap().contains("unknown command"));
+
+        assert!(
+            command(
+                "/clear",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+        assert_eq!(persisted, 0);
+        assert!(agent.messages().is_empty());
+        assert_ne!(session.id, initial_id);
+
+        assert!(
+            !command(
+                "/exit",
+                &mut agent,
+                &mut session,
+                &mut ui,
+                &config,
+                &mut persisted
+            )
+            .unwrap()
+        );
+    }
+}
