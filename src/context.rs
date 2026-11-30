@@ -389,12 +389,26 @@ pub fn drop_oldest_turns(
         .take(max_drop_turns + 1)
         .skip(1)
     {
+        // Never replace an existing compacted summary pair by itself when no
+        // real turn is being dropped.
+        if drop_turns == 1
+            && split == 2
+            && messages[0]
+                .text()
+                .trim_start()
+                .starts_with(COMPACTED_PREFIX)
+        {
+            continue;
+        }
         let kept_slice = &messages[split..];
         let kept_tokens: u64 = kept_slice.iter().map(estimate_message_tokens).sum();
         if kept_tokens <= target_messages_tokens || drop_turns == max_drop_turns {
             let summary = build_fallback_summary(&messages[..split]);
             let compacted = build_compacted_messages(&summary, kept_slice, initial_goal.as_deref());
-            return Some((compacted, drop_turns));
+            let compacted_tokens: u64 = compacted.iter().map(estimate_message_tokens).sum();
+            if compacted_tokens < total_tokens {
+                return Some((compacted, drop_turns));
+            }
         }
     }
     None
@@ -622,6 +636,20 @@ mod tests {
         assert!(compacted[0].text().contains("Original user goal: turn 1"));
         assert_eq!(compacted[2].text(), "turn 2");
         assert_eq!(compacted[4].text(), "turn 3");
+    }
+
+    #[test]
+    fn drop_oldest_turns_does_not_degrade_existing_summary_without_progress() {
+        let messages = build_compacted_messages(
+            "Detailed LLM engineering handoff summary.",
+            &[
+                Message::user("current giant turn"),
+                Message::assistant(vec![ContentBlock::text("word ".repeat(1000))]),
+            ],
+            Some("original goal"),
+        );
+
+        assert!(drop_oldest_turns(&messages, 100, 1).is_none());
     }
 
     #[test]

@@ -136,6 +136,10 @@ impl Agent {
         self.settings.model = model.into();
     }
 
+    pub fn set_context_window(&mut self, window: u64) {
+        self.settings.context_window = window;
+    }
+
     pub fn system_prompt(&self) -> &str {
         &self.settings.system
     }

@@ -226,6 +226,12 @@ fn command(
                 ui.on_notice(&format!("model: {}", agent.model()));
             } else {
                 agent.set_model(arg);
+                if config.context_window.is_none() {
+                    agent.set_context_window(crate::context::default_context_window(
+                        &config.provider,
+                        agent.model(),
+                    ));
+                }
                 ui.on_notice(&format!("model switched to {}", agent.model()));
             }
         }
@@ -660,5 +666,72 @@ mod tests {
         assert_eq!(persisted, agent.messages().len());
         let reloaded = session.messages().unwrap();
         assert_eq!(reloaded.len(), agent.messages().len());
+    }
+
+    #[test]
+    fn model_switch_refreshes_inferred_context_window_only_when_unpinned() {
+        let ws = temp_workspace("interactive-model-window");
+        let sessions_dir = ws.path().join("sessions");
+
+        let unpinned = Config {
+            provider: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            context_window: None,
+            ..Config::default()
+        };
+        let mut agent = Agent::new(
+            std::sync::Arc::new(DummyProvider),
+            ToolRegistry::builtin(false),
+            AgentSettings::from_config(&unpinned, ws.path()),
+            ToolContext::new(ws.path(), false),
+        );
+        let mut session = Session::create_in(&sessions_dir, ws.path(), &unpinned.model).unwrap();
+        let mut persisted = 0usize;
+        let mut ui = RecordingUi::default();
+
+        assert_eq!(agent.context_stats().context_window, 128_000);
+        command(
+            "/model gpt-4.1",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &unpinned,
+            &mut persisted,
+        )
+        .unwrap();
+        assert_eq!(agent.context_stats().context_window, 1_000_000);
+        command(
+            "/model gpt-4o-mini",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &unpinned,
+            &mut persisted,
+        )
+        .unwrap();
+        assert_eq!(agent.context_stats().context_window, 128_000);
+
+        let pinned = Config {
+            provider: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            context_window: Some(32_768),
+            ..Config::default()
+        };
+        let mut pinned_agent = Agent::new(
+            std::sync::Arc::new(DummyProvider),
+            ToolRegistry::builtin(false),
+            AgentSettings::from_config(&pinned, ws.path()),
+            ToolContext::new(ws.path(), false),
+        );
+        command(
+            "/model gpt-4.1",
+            &mut pinned_agent,
+            &mut session,
+            &mut ui,
+            &pinned,
+            &mut persisted,
+        )
+        .unwrap();
+        assert_eq!(pinned_agent.context_stats().context_window, 32_768);
     }
 }
