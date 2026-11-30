@@ -8,9 +8,14 @@ const features = [
     tag: 'rust',
   },
   {
-    title: 'Multi-provider streaming',
-    body: 'OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo over SSE, with automatic non-streaming fallback.',
-    tag: 'sse',
+    title: 'Streaming, retries & Ctrl+C',
+    body: 'OpenAI Chat Completions, Anthropic Messages, and Xiaomi MiMo over SSE with non-streaming fallback, transient 429/5xx/stream retries, and instant Ctrl+C process-group reaping.',
+    tag: 'resilience',
+  },
+  {
+    title: 'Approval modes & /undo',
+    body: 'Run in auto, ask (high-risk re-confirmation), or read-only mode. Every write and edit renders an inline colored diff and pushes to a hash-checked /undo stack.',
+    tag: 'trust',
   },
   {
     title: 'Context governance',
@@ -18,18 +23,13 @@ const features = [
     tag: 'tokens',
   },
   {
-    title: 'Built-in coding tools',
-    body: 'read, write, edit, ls, grep, find, and bash — with argument validation, timeouts, and panic containment. Everything a coding agent needs, nothing it does not.',
-    tag: 'tools',
-  },
-  {
     title: 'Resumable transcripts',
-    body: 'Every message, tool call, and compaction checkpoint is appended to an append-only JSONL session. Resume exactly where you left off with --resume.',
+    body: 'Every message, tool call, and compaction checkpoint is appended to JSONL sessions. Browse and jump across threads with /sessions, /resume, or --session.',
     tag: 'jsonl',
   },
   {
     title: 'Project conventions',
-    body: 'Automatically discovers AGENTS.md, .rpi/rules.md, .rpi/instructions.md, and CLAUDE.md from your home directory down to the working directory.',
+    body: 'Automatically discovers AGENTS.md, .rpi/rules.md, .rpi/instructions.md, and CLAUDE.md from ~/.rpi/ and the git root down to your working directory.',
     tag: 'agents.md',
   },
 ];
@@ -59,7 +59,7 @@ const tools = [
   { name: 'ls', desc: 'List directory entries, directories first', args: 'path, limit' },
   { name: 'grep', desc: 'Regex search over file contents', args: 'pattern, path, glob' },
   { name: 'find', desc: 'Wildcard search on file names', args: 'pattern, path, limit' },
-  { name: 'bash', desc: 'Execute sh -c with timeout', args: 'command, timeout_ms, cwd' },
+  { name: 'bash', desc: 'Execute sh -c with timeout and process-group Ctrl+C kill', args: 'command, timeout_ms, cwd' },
 ];
 ---
 
@@ -239,8 +239,9 @@ const tools = [
               <h3>Run</h3>
               <p class="muted">Drop into the REPL, or script it with one-shot mode.</p>
               <pre><code><span class="dim">$</span> rpi                          <span class="dim"># interactive REPL</span>
-<span class="dim">$</span> rpi -p "summarise src/lib.rs"  <span class="dim"># one-shot</span>
-<span class="dim">$</span> rpi -r                        <span class="dim"># resume latest session</span></code></pre>
+<span class="dim">$</span> rpi --approval ask           <span class="dim"># confirm write, edit, and bash</span>
+<span class="dim">$</span> rpi --read-only -p "inspect" <span class="dim"># one-shot without mutating tools</span>
+<span class="dim">$</span> rpi -r                       <span class="dim"># resume latest session</span></code></pre>
             </div>
           </article>
         </div>

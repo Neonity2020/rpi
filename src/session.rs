@@ -217,12 +217,26 @@ impl Session {
         Session::list_in(&dir)
     }
 
+    /// List up to `limit` newest sessions for `cwd`.
+    pub fn list_recent(cwd: &Path, limit: usize) -> Result<Vec<SessionSummary>> {
+        let dir = sessions_dir(cwd)?;
+        Session::list_recent_in(&dir, Some(limit))
+    }
+
     /// List sessions inside an explicit directory, newest first.
     pub fn list_in(dir: &Path) -> Result<Vec<SessionSummary>> {
+        Session::list_recent_in(dir, None)
+    }
+
+    /// List up to `limit` newest sessions inside an explicit directory without parsing older files.
+    pub fn list_recent_in(dir: &Path, limit: Option<usize>) -> Result<Vec<SessionSummary>> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             return Ok(Vec::new());
         };
-        let mut items: Vec<((u128, u64), SessionSummary)> = Vec::new();
+        let mut candidates: Vec<((u128, u64), String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -234,26 +248,33 @@ impl Session {
                 .unwrap_or("session")
                 .to_string();
             let key = parse_session_key(&id);
+            candidates.push((key, id, path));
+        }
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+        let mut items = Vec::new();
+        for (key, id, path) in candidates {
+            if let Some(max) = limit
+                && items.len() >= max
+            {
+                break;
+            }
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
             };
             let (created, model) = parse_header_meta(&text, key.0 as u64);
             let messages = parse_messages(&text);
             let preview = first_prompt_preview(&messages);
-            items.push((
-                key,
-                SessionSummary {
-                    id,
-                    path,
-                    created,
-                    model,
-                    message_count: messages.len(),
-                    preview,
-                },
-            ));
+            items.push(SessionSummary {
+                id,
+                path,
+                created,
+                model,
+                message_count: messages.len(),
+                preview,
+            });
         }
-        items.sort_by_key(|a| std::cmp::Reverse(a.0));
-        Ok(items.into_iter().map(|(_, summary)| summary).collect())
+        Ok(items)
     }
 
     /// Load a session for `cwd` by exact id or unique prefix.
@@ -584,6 +605,10 @@ mod tests {
         let ids: Vec<&str> = listed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["2000-1", "2000", "1000"]);
         assert_eq!(listed[0].preview, "third task");
+
+        let top_two = Session::list_recent_in(&dir, Some(2)).unwrap();
+        let top_ids: Vec<&str> = top_two.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(top_ids, vec!["2000-1", "2000"]);
 
         let (loaded, msgs) = Session::load_by_id_in(&dir, &dir, "100")
             .unwrap()

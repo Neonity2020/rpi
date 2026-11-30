@@ -10,6 +10,28 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Stream a file in chunks and compute `(fnv1a_64, byte_len)` without loading it all into memory.
+pub fn hash_file(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n] {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        total += n as u64;
+    }
+    Ok((hash, total))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op<'a> {
     Context(usize, usize, &'a str),
@@ -261,5 +283,16 @@ mod tests {
     fn fnv1a_hash_is_stable_and_sensitive() {
         assert_eq!(fnv1a_64(b"hello"), fnv1a_64(b"hello"));
         assert_ne!(fnv1a_64(b"hello"), fnv1a_64(b"hellp"));
+    }
+
+    #[test]
+    fn hash_file_matches_in_memory_fnv1a() {
+        let path = std::env::temp_dir().join(format!("rpi-hash-test-{}.bin", std::process::id()));
+        let payload = b"streaming-hash-payload-0123456789".repeat(2500);
+        std::fs::write(&path, &payload).unwrap();
+        let (hash, len) = hash_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(len, payload.len() as u64);
+        assert_eq!(hash, fnv1a_64(&payload));
     }
 }

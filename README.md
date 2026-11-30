@@ -173,7 +173,7 @@ rpi -r                                  # resume the latest session for this dir
 rpi --session 174                       # resume a session by ID or unique prefix
 rpi --approval ask                      # confirm before write, edit, or bash
 rpi --read-only -p "inspect src/"       # drop mutating tools from schema and execution
-rpi --yes --approval ask -p "apply fix" # override ask mode cleanly for scripts
+rpi --yes -p "apply fix"                # override RPI_APPROVAL=ask cleanly for scripts
 rpi -m claude-sonnet-4-5 --provider anthropic
 rpi --model=gpt-4o-mini --env-file=~/.config/rpi/work.env
 rpi --no-conventions -p "list exported types"
@@ -190,7 +190,7 @@ All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--se
 | `/help` (`/?`) | Show REPL commands and keybindings |
 | `/model [name]` | Show or switch the active model for this session |
 | `/approval [mode]` (`/mode`) | Show or switch approval mode (`read-only`, `ask`, `auto`) |
-| `/undo [n]` | Roll back the last `n` (default `1`) file `write`/`edit` changes |
+| `/undo [n] [--force] \| drop` | Roll back the last `n` (default `1`) file `write`/`edit` changes or drop the top entry |
 | `/tools` | List active tools under the current approval mode |
 | `/session` | Show the current session file path and message count |
 | `/sessions` | List saved sessions for the current working directory |

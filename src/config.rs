@@ -52,7 +52,7 @@ pub struct Config {
     pub context_window: Option<u64>,
     /// Automatically prune/compact older turns before overflowing the context window.
     pub auto_compact: bool,
-    /// Load project convention files (`AGENTS.md`, `CLAUDE.md`, `.rpi/instructions.md`).
+    /// Load project convention files (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`).
     pub load_conventions: bool,
     /// Tool permission mode (`auto`, `ask`, or `read-only`).
     pub approval: ApprovalMode,

@@ -213,7 +213,23 @@ impl Ui for StreamUi {
         } else {
             "  allow? [y]es / [n]o / [a]lways: "
         };
-        print!("{}", self.style.yellow(prompt));
+        let styled_prompt = self.style.yellow(prompt);
+        if std::io::stdin().is_terminal()
+            && let Ok(mut editor) = rustyline::DefaultEditor::new()
+        {
+            return match editor.readline(&styled_prompt) {
+                Ok(line) => parse_approval_input(&line, request.high_risk),
+                Err(rustyline::error::ReadlineError::Interrupted) => {
+                    println!();
+                    ApprovalDecision::Cancel
+                }
+                Err(_) => {
+                    println!();
+                    ApprovalDecision::Deny(None)
+                }
+            };
+        }
+        print!("{styled_prompt}");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() {

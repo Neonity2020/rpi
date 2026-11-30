@@ -1,9 +1,9 @@
 //! Shell execution tool.
 //!
 //! Output is drained on dedicated threads so a chatty child cannot deadlock on
-//! a full pipe, and the wait loop enforces a wall-clock deadline by killing the
-//! process. Descendants that outlive the shell are not reaped (that would need
-//! process-group management); keep long-lived servers out of agent commands.
+//! a full pipe, and the wait loop enforces a wall-clock deadline and `Ctrl+C`
+//! cancellation. On Unix, commands run in their own `process_group(0)` so
+//! timeout or cancellation kills the entire process tree (`SIGKILL` on `-pid`).
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -196,8 +196,9 @@ impl Tool for BashTool {
 
 #[cfg(unix)]
 fn kill_process_tree(child: &mut Child) {
-    let pid = child.id() as i32;
-    if pid > 0 {
+    if let Ok(pid) = i32::try_from(child.id())
+        && pid > 0
+    {
         unsafe extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
@@ -223,13 +224,20 @@ fn shell_command(command: &str) -> Command {
     process
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn shell_command(command: &str) -> Command {
     use std::os::unix::process::CommandExt;
 
     let mut process = Command::new("sh");
     process.arg("-c").arg(command);
     process.process_group(0);
+    process
+}
+
+#[cfg(not(any(unix, windows)))]
+fn shell_command(command: &str) -> Command {
+    let mut process = Command::new("sh");
+    process.arg("-c").arg(command);
     process
 }
 

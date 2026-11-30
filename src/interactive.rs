@@ -183,7 +183,7 @@ fn run_prompt(
             ));
         }
         // The agent already rolled the transcript back for this turn.
-        Err(Error::Cancelled) => ui.on_notice("interrupted; nothing was sent to the model"),
+        Err(Error::Cancelled) => ui.on_notice("interrupted; turn rolled back"),
         Err(e) => ui.on_notice(&format!("error: {e}")),
     }
 }
@@ -397,19 +397,33 @@ fn command(
                 }
             }
         }
-        "/undo" => match agent.undo_last_edit() {
-            Ok(msg) => ui.on_notice(&msg),
-            Err(e) => ui.on_notice(&format!("{e}")),
+        "/undo" => match parse_undo_args(arg) {
+            Ok((_, _, true)) => match agent.drop_last_undo() {
+                Ok(msg) => ui.on_notice(&msg),
+                Err(e) => ui.on_notice(&format!("{e}")),
+            },
+            Ok((count, force, false)) => {
+                for _ in 0..count {
+                    match agent.undo_last_edit_with(force) {
+                        Ok(msg) => ui.on_notice(&msg),
+                        Err(e) => {
+                            ui.on_notice(&format!("{e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(usage) => ui.on_notice(usage),
         },
         "/sessions" => {
             let listed = match session.path.parent() {
-                Some(dir) => Session::list_in(dir)?,
-                None => Session::list(&session.cwd)?,
+                Some(dir) => Session::list_recent_in(dir, Some(15))?,
+                None => Session::list_recent(&session.cwd, 15)?,
             };
             if listed.is_empty() {
                 ui.on_notice("no saved sessions for this directory");
             } else {
-                for item in listed.into_iter().take(15) {
+                for item in listed {
                     let marker = if item.id == session.id { "*" } else { " " };
                     let model = if item.model.is_empty() {
                         "-"
@@ -436,6 +450,7 @@ fn command(
                         *persisted = messages.len();
                         agent.set_messages(messages);
                         agent.clear_undo();
+                        agent.clear_always_allowed();
                         *session = new_session;
                         ui.on_notice(&format!(
                             "resumed session {} ({} messages)",
@@ -454,12 +469,39 @@ fn command(
     Ok(true)
 }
 
+fn parse_undo_args(arg: &str) -> std::result::Result<(usize, bool, bool), &'static str> {
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Ok((1, false, false));
+    }
+    if tokens.len() == 1 && tokens[0] == "drop" {
+        return Ok((0, false, true));
+    }
+    let mut count: Option<usize> = None;
+    let mut force = false;
+    for token in tokens {
+        match token {
+            "--force" | "-f" if !force => force = true,
+            _ if count.is_none() => {
+                let parsed = token
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or("usage: /undo [n] [--force] | /undo drop")?;
+                count = Some(parsed);
+            }
+            _ => return Err("usage: /undo [n] [--force] | /undo drop"),
+        }
+    }
+    Ok((count.unwrap_or(1), force, false))
+}
+
 const HELP: &str = "\
 commands:
   /help              show this help
   /model [name]      show or switch the model for this session
   /approval [mode]   show or switch approval mode (auto | ask | read-only)
-  /undo              revert the most recent file edit or write
+  /undo [n] [flags]  revert recent file edits (`--force`, or `/undo drop`)
   /tools             list available tools
   /session           show the session file and message count
   /sessions          list recent sessions for this directory
@@ -895,5 +937,150 @@ mod tests {
         assert_eq!(session.id, older_id);
         assert_eq!(persisted, 1);
         assert_eq!(agent.messages()[0].text(), "older prompt");
+    }
+
+    #[test]
+    fn undo_command_supports_count_force_drop_and_clears_always_allowed_on_session_change() {
+        use crate::approval::{ApprovalDecision, ApprovalRequest};
+        use serde_json::json;
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        assert_eq!(parse_undo_args(""), Ok((1, false, false)));
+        assert_eq!(parse_undo_args("3"), Ok((3, false, false)));
+        assert_eq!(parse_undo_args("2 --force"), Ok((2, true, false)));
+        assert_eq!(parse_undo_args("-f 2"), Ok((2, true, false)));
+        assert_eq!(parse_undo_args("drop"), Ok((0, false, true)));
+        assert!(parse_undo_args("0").is_err());
+        assert!(parse_undo_args("nope").is_err());
+
+        struct StepProvider(Mutex<VecDeque<Vec<ContentBlock>>>);
+        impl Provider for StepProvider {
+            fn name(&self) -> &str {
+                "step"
+            }
+            fn stream(
+                &self,
+                _request: &ChatRequest<'_>,
+                _sink: &mut dyn FnMut(StreamEvent) -> bool,
+            ) -> Result<StreamOutcome> {
+                let blocks = self.0.lock().unwrap().pop_front().unwrap();
+                Ok(StreamOutcome {
+                    blocks,
+                    stop_reason: "stop".into(),
+                    usage: Usage::default(),
+                })
+            }
+        }
+        #[derive(Default)]
+        struct AllowSessionUi {
+            notices: Vec<String>,
+        }
+        impl Ui for AllowSessionUi {
+            fn on_notice(&mut self, message: &str) {
+                self.notices.push(message.to_string());
+            }
+            fn confirm_tool(&mut self, _request: &ApprovalRequest) -> ApprovalDecision {
+                ApprovalDecision::AllowToolForSession
+            }
+        }
+
+        let ws = temp_workspace("interactive-undo-count");
+        let sessions_dir = ws.path().join("sessions");
+        let config = Config {
+            model: "test-model".into(),
+            approval: ApprovalMode::Ask,
+            ..Config::default()
+        };
+        let provider = std::sync::Arc::new(StepProvider(Mutex::new(VecDeque::from([
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "write".into(),
+                input: json!({"path": "f1.txt", "content": "one\n"}),
+            }],
+            vec![ContentBlock::ToolUse {
+                id: "c2".into(),
+                name: "write".into(),
+                input: json!({"path": "f2.txt", "content": "two\n"}),
+            }],
+            vec![ContentBlock::text("done")],
+        ]))));
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::builtin(false),
+            AgentSettings::from_config(&config, ws.path()),
+            ToolContext::new(ws.path(), false),
+        );
+        let mut ui = AllowSessionUi::default();
+        agent.run_turn("write two files", &mut ui).unwrap();
+        assert_eq!(agent.undo_count(), 2);
+        assert_eq!(agent.always_allowed_tools(), vec!["write"]);
+
+        let other = Session::create_in(&sessions_dir, ws.path(), "test-model").unwrap();
+        let other_id = other.id.clone();
+        let mut session = Session::create_in(&sessions_dir, ws.path(), "test-model").unwrap();
+        let mut persisted = 0usize;
+
+        command(
+            "/undo nope",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert!(ui.notices.last().unwrap().contains("usage: /undo"));
+
+        // External edit blocks `/undo 2`, then `/undo drop` skips f2 and `/undo` reverts f1.
+        std::fs::write(ws.path().join("f2.txt"), "external\n").unwrap();
+        command(
+            "/undo 2",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert!(ui.notices.last().unwrap().contains("modified externally"));
+        assert_eq!(agent.undo_count(), 2);
+
+        command(
+            "/undo drop",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert_eq!(agent.undo_count(), 1);
+        assert!(ws.path().join("f2.txt").exists());
+
+        // Force-undo f1 after an external edit.
+        std::fs::write(ws.path().join("f1.txt"), "external1\n").unwrap();
+        command(
+            "/undo --force",
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert_eq!(agent.undo_count(), 0);
+        assert!(!ws.path().join("f1.txt").exists());
+
+        command(
+            &format!("/resume {other_id}"),
+            &mut agent,
+            &mut session,
+            &mut ui,
+            &config,
+            &mut persisted,
+        )
+        .unwrap();
+        assert!(agent.always_allowed_tools().is_empty());
     }
 }

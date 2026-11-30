@@ -76,19 +76,12 @@ fn run() -> Result<()> {
     }
 
     let cwd = std::env::current_dir()?;
+    validate_cli_conflicts(&cli)?;
     let mut config = Config::load_with_cli(cli.provider.as_deref(), cli.model.as_deref())?;
     if cli.no_conventions {
         config.load_conventions = false;
     }
-    if let Some(raw) = cli.approval.as_deref() {
-        config.approval = ApprovalMode::parse(raw)?;
-    }
-    if cli.yes {
-        config.approval = ApprovalMode::Auto;
-    }
-    if cli.read_only {
-        config.approval = ApprovalMode::ReadOnly;
-    }
+    config.approval = resolve_approval_override(&cli, config.approval)?;
     config.validate()?;
 
     if config.api_key.is_none() {
@@ -269,6 +262,41 @@ fn next_value(
     }
 }
 
+fn validate_cli_conflicts(cli: &Cli) -> Result<()> {
+    if cli.resume && cli.session.is_some() {
+        return Err(Error::Config(
+            "cannot combine --resume with --session; specify only one".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_approval_override(cli: &Cli, base: ApprovalMode) -> Result<ApprovalMode> {
+    let mut chosen: Option<ApprovalMode> = None;
+    for candidate in [
+        cli.approval
+            .as_deref()
+            .map(ApprovalMode::parse)
+            .transpose()?,
+        cli.read_only.then_some(ApprovalMode::ReadOnly),
+        cli.yes.then_some(ApprovalMode::Auto),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(prev) = chosen
+            && prev != candidate
+        {
+            return Err(Error::Config(
+                "conflicting approval flags: specify only one of --approval, --read-only, or --yes"
+                    .to_string(),
+            ));
+        }
+        chosen = Some(candidate);
+    }
+    Ok(chosen.unwrap_or(base))
+}
+
 const HELP: &str = "\
 rpi — a small, readable AI coding agent
 
@@ -418,5 +446,30 @@ mod tests {
         assert_eq!(cli.session.as_deref(), Some("170000"));
         assert!(cli.read_only);
         assert!(cli.yes);
+    }
+
+    #[test]
+    fn rejects_conflicting_approval_and_session_flags() {
+        let ro_yes = parse(&["--read-only", "--yes"]).unwrap();
+        let err = resolve_approval_override(&ro_yes, ApprovalMode::Auto)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("conflicting approval flags"), "{err}");
+
+        let app_yes = parse(&["--approval", "read-only", "--yes"]).unwrap();
+        assert!(resolve_approval_override(&app_yes, ApprovalMode::Auto).is_err());
+
+        let same = parse(&["--approval", "read-only", "--read-only"]).unwrap();
+        assert_eq!(
+            resolve_approval_override(&same, ApprovalMode::Auto).unwrap(),
+            ApprovalMode::ReadOnly
+        );
+
+        let sess = parse(&["--resume", "--session", "123"]).unwrap();
+        let err = validate_cli_conflicts(&sess).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot combine --resume with --session"),
+            "{err}"
+        );
     }
 }

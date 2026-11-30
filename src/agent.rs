@@ -64,8 +64,8 @@ struct FileUndoEntry {
     path: PathBuf,
     display: String,
     before: Option<Vec<u8>>,
-    after_hash: Option<u64>,
-    after_len: Option<usize>,
+    after_hash: u64,
+    after_len: u64,
 }
 
 /// Summary of one context-compaction pass.
@@ -188,38 +188,64 @@ impl Agent {
         self.undo_stack.clear();
     }
 
+    pub fn clear_always_allowed(&mut self) {
+        self.always_allowed.clear();
+    }
+
     /// Revert the most recent `write` or `edit` made during this session,
     /// refusing to overwrite files modified externally since the tool ran.
     pub fn undo_last_edit(&mut self) -> Result<String> {
+        self.undo_last_edit_with(false)
+    }
+
+    /// Revert the most recent `write` or `edit`, optionally bypassing external-edit checks.
+    pub fn undo_last_edit_with(&mut self, force: bool) -> Result<String> {
         let Some(entry) = self.undo_stack.pop() else {
             return Err(Error::Tool("nothing to undo in this session".to_string()));
         };
-        if let (Some(expected_hash), Some(expected_len)) = (entry.after_hash, entry.after_len) {
-            let matches_expected = match std::fs::read(&entry.path) {
-                Ok(current) => current.len() == expected_len && fnv1a_64(&current) == expected_hash,
-                Err(_) => false,
-            };
+        if !force {
+            let matches_expected = crate::diff::hash_file(&entry.path).ok()
+                == Some((entry.after_hash, entry.after_len));
             if !matches_expected {
+                let display = entry.display.clone();
                 self.undo_stack.push(entry);
-                return Err(Error::Tool(
-                    "cannot undo: target file was modified externally after the edit".to_string(),
-                ));
+                return Err(Error::Tool(format!(
+                    "cannot undo {display}: file was modified externally (use `/undo --force` to overwrite or `/undo drop` to skip)"
+                )));
             }
         }
         match &entry.before {
             Some(previous) => {
-                std::fs::write(&entry.path, previous)?;
+                if let Err(e) = std::fs::write(&entry.path, previous) {
+                    self.undo_stack.push(entry);
+                    return Err(e.into());
+                }
                 Ok(format!(
                     "reverted {} ({} bytes restored)",
                     entry.display,
                     previous.len()
                 ))
             }
-            None => {
-                std::fs::remove_file(&entry.path)?;
-                Ok(format!("removed newly created {}", entry.display))
-            }
+            None => match std::fs::remove_file(&entry.path) {
+                Ok(()) => Ok(format!("removed newly created {}", entry.display)),
+                Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => Ok(format!(
+                    "already absent; cleared undo entry for {}",
+                    entry.display
+                )),
+                Err(e) => {
+                    self.undo_stack.push(entry);
+                    Err(e.into())
+                }
+            },
         }
+    }
+
+    /// Discard the top entry from the `/undo` stack without touching disk.
+    pub fn drop_last_undo(&mut self) -> Result<String> {
+        let Some(entry) = self.undo_stack.pop() else {
+            return Err(Error::Tool("nothing to undo in this session".to_string()));
+        };
+        Ok(format!("dropped undo entry for {}", entry.display))
     }
 
     pub fn system_prompt(&self) -> &str {
@@ -266,11 +292,13 @@ impl Agent {
         }
     }
 
-    /// Drop the conversation but keep the tool/model configuration.
+    /// Drop the conversation and per-session approvals/undo state while keeping model config.
     pub fn clear(&mut self) {
         self.messages.clear();
         self.usage = Usage::default();
         self.last_input_tokens = None;
+        self.always_allowed.clear();
+        self.undo_stack.clear();
     }
 
     /// Approximate size of the transcript in tokens (ASCII + CJK aware).
@@ -529,6 +557,10 @@ impl Agent {
                                 });
                                 return ToolOutcome::err(detail);
                             }
+                            ApprovalDecision::Cancel => {
+                                self.cancel.store(true, Ordering::SeqCst);
+                                return ToolOutcome::err("interrupted by user");
+                            }
                         }
                     }
                 }
@@ -567,12 +599,15 @@ impl Agent {
     }
 
     fn push_undo(&mut self, path: PathBuf, display: String, before: Option<Vec<u8>>) {
-        let (after_hash, after_len) = match std::fs::read(&path) {
-            Ok(bytes) if bytes.len() <= MAX_UNDO_BYTES => {
-                (Some(fnv1a_64(&bytes)), Some(bytes.len()))
-            }
-            _ => (None, None),
+        let Ok((after_hash, after_len)) = crate::diff::hash_file(&path) else {
+            return;
         };
+        if let Some(prev) = before.as_deref()
+            && prev.len() as u64 == after_len
+            && fnv1a_64(prev) == after_hash
+        {
+            return;
+        }
         if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
             self.undo_stack.remove(0);
         }
@@ -1613,5 +1648,89 @@ mod tests {
         assert!(matches!(err, Error::Cancelled), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(agent.messages().is_empty());
+    }
+
+    #[test]
+    fn undo_hardening_skips_noop_supports_force_and_drop_and_clear_resets_approvals() {
+        let ws = temp_workspace("agent-undo-hardening");
+        std::fs::write(ws.path().join("same.txt"), "unchanged\n").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "write".into(),
+                input: json!({"path": "same.txt", "content": "unchanged\n"}),
+            }],
+            vec![ContentBlock::ToolUse {
+                id: "c2".into(),
+                name: "write".into(),
+                input: json!({"path": "first.txt", "content": "v1\n"}),
+            }],
+            vec![ContentBlock::ToolUse {
+                id: "c3".into(),
+                name: "edit".into(),
+                input: json!({"path": "first.txt", "old_string": "v1", "new_string": "v2"}),
+            }],
+            vec![ContentBlock::text("done")],
+        ]));
+        let mut cfg = settings();
+        cfg.approval = ApprovalMode::Ask;
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::builtin(false),
+            cfg,
+            ToolContext::new(ws.path(), false),
+        );
+
+        struct AlwaysAllowUi;
+        impl Ui for AlwaysAllowUi {
+            fn confirm_tool(&mut self, _request: &ApprovalRequest) -> ApprovalDecision {
+                ApprovalDecision::AllowToolForSession
+            }
+        }
+        agent.run_turn("edits", &mut AlwaysAllowUi).unwrap();
+        // `same.txt` was a no-op write, so only `first.txt` write + edit were pushed.
+        assert_eq!(agent.undo_count(), 2);
+        assert_eq!(agent.always_allowed_tools(), vec!["edit", "write"]);
+
+        // External modification blocks normal undo, drop removes top entry so earlier entry succeeds.
+        std::fs::write(ws.path().join("first.txt"), "external\n").unwrap();
+        assert!(agent.undo_last_edit().is_err());
+        assert!(agent.drop_last_undo().unwrap().contains("dropped"));
+        assert_eq!(agent.undo_count(), 1);
+        // Force undo removes `first.txt` even though it was externally modified.
+        assert!(agent.undo_last_edit_with(true).unwrap().contains("removed"));
+        assert!(!ws.path().join("first.txt").exists());
+
+        agent.clear();
+        assert!(agent.always_allowed_tools().is_empty());
+        assert_eq!(agent.undo_count(), 0);
+    }
+
+    #[test]
+    fn approval_cancel_aborts_and_rolls_back_turn() {
+        let ws = temp_workspace("agent-approval-cancel");
+        let mut cfg = settings();
+        cfg.approval = ApprovalMode::Ask;
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![ContentBlock::ToolUse {
+            id: "c1".into(),
+            name: "write".into(),
+            input: json!({"path": "a.txt", "content": "hello"}),
+        }]]));
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::builtin(false),
+            cfg,
+            ToolContext::new(ws.path(), false),
+        );
+        struct CancelUi;
+        impl Ui for CancelUi {
+            fn confirm_tool(&mut self, _request: &ApprovalRequest) -> ApprovalDecision {
+                ApprovalDecision::Cancel
+            }
+        }
+        let err = agent.run_turn("write a.txt", &mut CancelUi).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(agent.messages().is_empty());
+        assert!(!ws.path().join("a.txt").exists());
     }
 }

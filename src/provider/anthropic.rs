@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::sse::SseReader;
 use super::{
     ChatRequest, Provider, StreamEvent, StreamOutcome, content_text, emit, http_agent,
-    http_status_error, parse_retry_after, parse_tool_input, transport_error,
+    http_status_error, parse_retry_after, parse_tool_input, stream_io_error, transport_error,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -447,8 +447,12 @@ impl Provider for AnthropicProvider {
         if content_type.contains("text/event-stream") {
             let reader = std::io::BufReader::new(response.body_mut().as_reader());
             self.consume_stream(reader, sink)
+                .map_err(|e| stream_io_error(&self.url, e))
         } else {
-            let body = response.body_mut().read_to_string()?;
+            let body = response
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| transport_error(&self.url, e))?;
             self.consume_full(&body, sink)
         }
     }

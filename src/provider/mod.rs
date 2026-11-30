@@ -167,6 +167,18 @@ pub(crate) fn http_status_error(
     }
 }
 
+/// True for transient socket/stream I/O failures worth retrying before output is emitted.
+pub(crate) fn is_transient_io_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
 /// Classify a `ureq` transport failure into [`Error::TransientHttp`] or [`Error::Http`].
 ///
 /// `ConnectionRefused` fails fast rather than retrying.
@@ -174,14 +186,7 @@ pub(crate) fn transport_error(url: &str, err: ureq::Error) -> Error {
     let message = format!("request to {url} failed: {err}");
     let transient = match &err {
         ureq::Error::Timeout(_) => true,
-        ureq::Error::Io(io) => matches!(
-            io.kind(),
-            std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::Interrupted
-        ),
+        ureq::Error::Io(io) => is_transient_io_kind(io.kind()),
         _ => false,
     };
     if transient {
@@ -191,6 +196,17 @@ pub(crate) fn transport_error(url: &str, err: ureq::Error) -> Error {
         }
     } else {
         Error::Http(message)
+    }
+}
+
+/// Upgrade transient stream-read [`Error::Io`] errors into [`Error::TransientHttp`].
+pub(crate) fn stream_io_error(url: &str, err: Error) -> Error {
+    match err {
+        Error::Io(io) if is_transient_io_kind(io.kind()) => Error::TransientHttp {
+            message: format!("stream from {url} interrupted: {io}"),
+            retry_after: None,
+        },
+        other => other,
     }
 }
 
@@ -289,5 +305,20 @@ mod tests {
         let mut headers = ureq::http::HeaderMap::new();
         headers.insert("retry-after", "120".parse().unwrap());
         assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn stream_io_error_upgrades_transient_io_kinds() {
+        let eof = stream_io_error(
+            "https://example.com",
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof",
+            )),
+        );
+        assert!(matches!(eof, Error::TransientHttp { .. }), "{eof}");
+
+        let other = stream_io_error("https://example.com", Error::Provider("bad sse".into()));
+        assert!(matches!(other, Error::Provider(_)), "{other}");
     }
 }

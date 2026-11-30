@@ -494,3 +494,96 @@ fn transient_429_is_retried_and_succeeds() {
     assert_eq!(report.text, "recovered after retry");
     handle.join().expect("server thread");
 }
+
+#[test]
+fn truncated_sse_stream_before_first_token_is_retried_and_succeeds() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        for attempt in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            panic!("timed out waiting for request {attempt}");
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).expect("blocking");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+                line.clear();
+            }
+            let mut req_body = vec![0u8; content_length];
+            reader.read_exact(&mut req_body).expect("request body");
+
+            if attempt == 0 {
+                // Advertise a chunked SSE stream and drop immediately before the terminator.
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                )
+                .expect("partial sse header");
+                stream.flush().expect("flush");
+            } else {
+                let sse_body = format!(
+                    "{}{}{}",
+                    sse_openai(&json!({
+                        "choices": [{"delta": {"content": "recovered after stream drop"}, "finish_reason": null}]
+                    })),
+                    sse_openai(&json!({
+                        "choices": [{"delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                    })),
+                    "data: [DONE]\n\n"
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                )
+                .expect("200 response");
+                stream.flush().expect("flush");
+            }
+        }
+    });
+
+    let config = config(format!("http://127.0.0.1:{port}/v1"), "openai");
+    let provider: Arc<dyn Provider> = provider::build(&config).expect("provider").into();
+    let mut agent = Agent::new(
+        provider,
+        ToolRegistry::builtin(false),
+        AgentSettings {
+            model: config.model.clone(),
+            system: String::new(),
+            max_tokens: 64,
+            temperature: 0.0,
+            max_steps: 2,
+            context_window: config.effective_context_window(),
+            auto_compact: false,
+            conventions: Vec::new(),
+            approval: config.approval,
+            max_retries: config.max_retries,
+        },
+        ToolContext::new(std::env::temp_dir(), false),
+    );
+    let report = agent
+        .run_turn("hi", &mut PlainUi::new(Style::plain()))
+        .expect("pre-token stream EOF should retry and succeed");
+    assert_eq!(report.text, "recovered after stream drop");
+    handle.join().expect("server thread");
+}
