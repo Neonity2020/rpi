@@ -155,7 +155,7 @@ echo "ok"
 
 if [[ "${SKIP_CTRLC_PROBE:-0}" != "1" ]]; then
   echo "== Ctrl+C semantics (pty) =="
-  python3 scripts/ctrlc_probe.py --bin "$bin" --delay 3
+  python3 scripts/verify/ctrlc_probe.py --bin "$bin" --delay 3
 fi
 
 echo "smoke test passed"

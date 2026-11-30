@@ -13,7 +13,7 @@ Thanks for your interest in contributing to `rpi`! This guide covers the project
 
 ## Prerequisites & Local Setup
 
-- **Rust**: Stable toolchain ≥ `1.85` (Edition 2024).
+- **Rust**: Stable toolchain ≥ `1.89` (Edition 2024).
 - **Python 3 & Bash**: Required to run the mock provider (`scripts/verify/mock_server.py`) and end-to-end smoke script (`scripts/verify/smoke.sh`).
 
 ```bash
@@ -87,7 +87,7 @@ cargo build && ./scripts/verify/smoke.sh
 - **New wire protocol**:
   1. Implement `Provider` in `src/provider/<name>.rs`, reusing `http_agent(config)`, `SseReader`, `http_error`, and `parse_tool_input`.
   2. Emit incremental `StreamEvent`s (`Text`, `Thinking`, `ToolUseStart`, `ToolUseArgs`) and return an authoritative `StreamOutcome`.
-  3. Add unit tests for streaming, non-streaming fallback, error payloads, and message translation, plus a loopback wire test in [`tests/http_e2e.rs`](tests/http_e2e.rs) (and [`scripts/mock_server.py`](scripts/mock_server.py) if applicable).
+  3. Add unit tests for streaming, non-streaming fallback, error payloads, and message translation, plus a loopback wire test in [`tests/http_e2e.rs`](tests/http_e2e.rs) (and [`scripts/verify/mock_server.py`](scripts/verify/mock_server.py) if applicable).
 
 ### Modifying UI or REPL Behavior
 

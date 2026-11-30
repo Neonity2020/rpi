@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
     paths-ignore:
       - "site/**"
       - "docs/**"
@@ -33,22 +33,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run unit and integration tests
-        run: cargo test
+        run: cargo test --locked
       - name: Run binary smoke tests
         run: |
-          cargo build
-          ./scripts/verify/smoke.sh
+          cargo build --locked
+          SKIP_CTRLC_PROBE=1 ./scripts/verify/smoke.sh
       - name: Run PTY Ctrl+C probe
         run: python3 scripts/verify/ctrlc_probe.py
 
   msrv:
-    name: MSRV (Rust 1.85)
+    name: MSRV (Rust 1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.89.0
       - uses: Swatinem/rust-cache@v2
       - name: Check compilation on MSRV
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets

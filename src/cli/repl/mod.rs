@@ -41,10 +41,10 @@ pub fn run(
     persisted: &mut usize,
 ) -> Result<()> {
     let history = history_path();
-    if let Some(path) = &history {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+    if let Some(path) = &history
+        && let Some(parent) = path.parent()
+    {
+        let _ = std::fs::create_dir_all(parent);
     }
     let mut editor = DefaultEditor::new()
         .map_err(|e| Error::Config(format!("cannot initialize line editor: {e}")))?;

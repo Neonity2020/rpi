@@ -106,10 +106,10 @@ impl OpenAiProvider {
             let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
                 continue; // usage-only chunk
             };
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                if !reason.is_empty() {
-                    stop_reason = reason.to_string();
-                }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+                && !reason.is_empty()
+            {
+                stop_reason = reason.to_string();
             }
             let Some(delta) = choice.get("delta") else {
                 continue;
@@ -143,42 +143,43 @@ impl OpenAiProvider {
                         calls.push(PartialCall::default());
                     }
                     let slot = &mut calls[index];
-                    if let Some(id) = call.get("id").and_then(Value::as_str) {
-                        if !id.is_empty() {
-                            slot.id = id.to_string();
-                        }
+                    if let Some(id) = call.get("id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        slot.id = id.to_string();
                     }
                     if let Some(function) = call.get("function") {
-                        if let Some(name) = function.get("name").and_then(Value::as_str) {
-                            if !name.is_empty() && name != slot.name {
-                                let was_named = !slot.name.is_empty();
-                                // Providers either repeat the full name or send it incrementally.
-                                if !was_named || name.starts_with(slot.name.as_str()) {
-                                    slot.name = name.to_string();
-                                } else {
-                                    slot.name.push_str(name);
-                                }
-                                if !was_named {
-                                    let event = StreamEvent::ToolUseStart {
-                                        index,
-                                        id: slot.id.clone(),
-                                        name: slot.name.clone(),
-                                    };
-                                    emit(sink, event)?;
-                                }
+                        if let Some(name) = function.get("name").and_then(Value::as_str)
+                            && !name.is_empty()
+                            && name != slot.name
+                        {
+                            let was_named = !slot.name.is_empty();
+                            // Providers either repeat the full name or send it incrementally.
+                            if !was_named || name.starts_with(slot.name.as_str()) {
+                                slot.name = name.to_string();
+                            } else {
+                                slot.name.push_str(name);
+                            }
+                            if !was_named {
+                                let event = StreamEvent::ToolUseStart {
+                                    index,
+                                    id: slot.id.clone(),
+                                    name: slot.name.clone(),
+                                };
+                                emit(sink, event)?;
                             }
                         }
-                        if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-                            if !args.is_empty() {
-                                slot.args.push_str(args);
-                                emit(
-                                    sink,
-                                    StreamEvent::ToolUseArgs {
-                                        index,
-                                        delta: args.to_string(),
-                                    },
-                                )?;
-                            }
+                        if let Some(args) = function.get("arguments").and_then(Value::as_str)
+                            && !args.is_empty()
+                        {
+                            slot.args.push_str(args);
+                            emit(
+                                sink,
+                                StreamEvent::ToolUseArgs {
+                                    index,
+                                    delta: args.to_string(),
+                                },
+                            )?;
                         }
                     }
                 }
@@ -238,13 +239,12 @@ impl OpenAiProvider {
             .get("reasoning_content")
             .or_else(|| message.get("reasoning"))
             .and_then(Value::as_str)
+            && !reasoning.is_empty()
         {
-            if !reasoning.is_empty() {
-                emit(sink, StreamEvent::Thinking(reasoning.to_string()))?;
-                blocks.push(ContentBlock::Thinking {
-                    text: reasoning.to_string(),
-                });
-            }
+            emit(sink, StreamEvent::Thinking(reasoning.to_string()))?;
+            blocks.push(ContentBlock::Thinking {
+                text: reasoning.to_string(),
+            });
         }
         let text = content_text(&message["content"]);
         if !text.is_empty() {

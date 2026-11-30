@@ -31,10 +31,10 @@ pub fn run() -> Result<()> {
 
     // `.env` is loaded before configuration so RPI_* keys work from the file.
     let env_file = config::load_dotenv(cli.env_file.as_deref().map(std::path::Path::new))?;
-    if cli.env_file.is_some() {
-        if let Some(path) = &env_file {
-            eprintln!("rpi: loaded env from {}", path.display());
-        }
+    if cli.env_file.is_some()
+        && let Some(path) = &env_file
+    {
+        eprintln!("rpi: loaded env from {}", path.display());
     }
 
     let prompt = cli.prompt.join(" ");

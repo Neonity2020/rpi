@@ -42,15 +42,14 @@ impl Tool for WriteTool {
         if path.is_dir() {
             return ToolOutcome::err(format!("{} is a directory", ctx.display(&path)));
         }
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                if let Err(e) = stdfs::create_dir_all(parent) {
-                    return ToolOutcome::err(format!(
-                        "cannot create parent directory {}: {e}",
-                        parent.display()
-                    ));
-                }
-            }
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+            && let Err(e) = stdfs::create_dir_all(parent)
+        {
+            return ToolOutcome::err(format!(
+                "cannot create parent directory {}: {e}",
+                parent.display()
+            ));
         }
         let before = if !path.exists() {
             Some(String::new())

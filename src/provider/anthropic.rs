@@ -116,10 +116,9 @@ impl AnthropicProvider {
                         .get("message")
                         .and_then(|m| m.get("stop_reason"))
                         .and_then(Value::as_str)
+                        && !reason.is_empty()
                     {
-                        if !reason.is_empty() {
-                            stop_reason = reason.to_string();
-                        }
+                        stop_reason = reason.to_string();
                     }
                 }
                 "content_block_start" => {
@@ -241,10 +240,9 @@ impl AnthropicProvider {
                         .get("delta")
                         .and_then(|d| d.get("stop_reason"))
                         .and_then(Value::as_str)
+                        && !reason.is_empty()
                     {
-                        if !reason.is_empty() {
-                            stop_reason = reason.to_string();
-                        }
+                        stop_reason = reason.to_string();
                     }
                 }
                 "error" => {
@@ -351,13 +349,13 @@ impl AnthropicProvider {
                     }
                 }
                 "thinking" => {
-                    if let Some(text) = block.get("thinking").and_then(Value::as_str) {
-                        if !text.is_empty() {
-                            emit(sink, StreamEvent::Thinking(text.to_string()))?;
-                            blocks.push(ContentBlock::Thinking {
-                                text: text.to_string(),
-                            });
-                        }
+                    if let Some(text) = block.get("thinking").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        emit(sink, StreamEvent::Thinking(text.to_string()))?;
+                        blocks.push(ContentBlock::Thinking {
+                            text: text.to_string(),
+                        });
                     }
                 }
                 "tool_use" => {

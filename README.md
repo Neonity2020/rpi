@@ -4,7 +4,7 @@ A small, readable AI coding agent for the terminal, written from scratch in Rust
 
 ```text
 $ rpi
-rpi 0.1.0 — gpt-4o-mini via openai
+rpi 0.2.0 — gpt-4o-mini via openai
 cwd /Users/me/project   tools read, write, edit, ls, grep, find, bash
 session /Users/me/.rpi/sessions/Users-me-project/1796040835575.jsonl
 type /help for commands, Ctrl+D to exit
@@ -32,13 +32,13 @@ See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals o
 
 ## Installation
 
-Requires a stable Rust toolchain (Edition 2024, Rust ≥ 1.85).
+Requires Rust 1.89 or newer.
 
 ```bash
 git clone https://github.com/Neonity2020/rpi.git
 cd rpi
-cargo build --release          # binary at target/release/rpi
-cargo install --path .         # or install into ~/.cargo/bin/rpi
+cargo build --release --locked  # binary at target/release/rpi
+cargo install --path . --locked  # or install into ~/.cargo/bin/rpi
 ```
 
 ## Configuration
