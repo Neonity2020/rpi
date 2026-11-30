@@ -49,7 +49,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             test "$version" = "rpi ${GITHUB_REF_NAME#v}"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -68,7 +68,7 @@ jobs:
         run: |
           sha256sum -- ./*.tar.gz > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-assets
           path: dist/*
