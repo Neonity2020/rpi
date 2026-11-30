@@ -30,6 +30,7 @@ import sys
 import tempfile
 import termios
 import time
+from pathlib import Path
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -120,25 +121,26 @@ class Checker:
 
 
 def start_mock(delay: float) -> tuple[subprocess.Popen, str]:
-    log = tempfile.NamedTemporaryFile(prefix="rpi-mock-", suffix=".log", delete=False)
-    proc = subprocess.Popen(
-        [sys.executable, os.path.join(REPO, "scripts", "verify", "mock_server.py"), "--port", "0", "--delay", str(delay)],
-        stdout=log,
-        stderr=subprocess.STDOUT,
-    )
-    port = None
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        text = open(log.name, encoding="utf-8", errors="replace").read()
-        match = re.search(r"127\.0\.0\.1:(\d+)", text)
-        if match:
-            port = match.group(1)
-            break
-        time.sleep(0.05)
-    if port is None:
+    with tempfile.TemporaryDirectory(prefix="rpi-mock-") as directory:
+        log = Path(directory) / "server.log"
+        command = [
+            sys.executable, os.path.join(REPO, "scripts", "verify", "mock_server.py"),
+            "--port", "0", "--delay", str(delay),
+        ]
+        with log.open("wb") as output:
+            proc = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            match = re.search(r"127\.0\.0\.1:(\d+)", log.read_text(errors="replace"))
+            if match:
+                return proc, f"http://127.0.0.1:{match.group(1)}/v1"
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
         proc.kill()
-        raise SystemExit("mock server did not start")
-    return proc, f"http://127.0.0.1:{port}/v1"
+        proc.wait(timeout=5)
+        detail = log.read_text(errors="replace").strip() or "no output"
+        raise SystemExit(f"mock server did not start:\n{detail}")
 
 
 def session_files(home: str) -> list[str]:
