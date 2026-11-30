@@ -1,0 +1,1091 @@
+---
+import Layout from '../layouts/Layout.astro';
+
+const features = [
+  {
+    title: 'Minimal & self-contained',
+    body: 'Only 7 direct crate dependencies, written from scratch in Rust. No OpenSSL, no framework baggage — one small binary you can read end to end.',
+    tag: 'rust',
+  },
+  {
+    title: 'Multi-provider streaming',
+    body: 'OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo over SSE, with automatic non-streaming fallback.',
+    tag: 'sse',
+  },
+  {
+    title: 'Context governance',
+    body: 'ASCII + CJK-aware token budgeting with three tiers — tool-output pruning, LLM compaction, and a hard-window guard — so long sessions never blow the context.',
+    tag: 'tokens',
+  },
+  {
+    title: 'Built-in coding tools',
+    body: 'read, write, edit, ls, grep, find, and bash — with argument validation, timeouts, and panic containment. Everything a coding agent needs, nothing it does not.',
+    tag: 'tools',
+  },
+  {
+    title: 'Resumable transcripts',
+    body: 'Every message, tool call, and compaction checkpoint is appended to an append-only JSONL session. Resume exactly where you left off with --resume.',
+    tag: 'jsonl',
+  },
+  {
+    title: 'Project conventions',
+    body: 'Automatically discovers AGENTS.md, .rpi/rules.md, .rpi/instructions.md, and CLAUDE.md from your home directory down to the working directory.',
+    tag: 'agents.md',
+  },
+];
+
+const tiers = [
+  {
+    n: 'Tier-1',
+    title: 'Deterministic pruning',
+    body: 'Oversized historical tool outputs are replaced with compact previews — keeping tool_use_id pairs intact and the most recent messages verbatim.',
+  },
+  {
+    n: 'Tier-2',
+    title: 'Conversation compaction',
+    body: 'Earlier turns are condensed via an LLM summary at a safe user-turn boundary, anchored to the original user goal so root intent survives repeated compactions.',
+  },
+  {
+    n: 'Tier-3',
+    title: 'Hard-window guard',
+    body: 'If the transcript still approaches 95% of the context window, the fewest oldest complete turns are dropped deterministically. Never a mid-tool dangling call.',
+  },
+];
+
+const tools = [
+  { name: 'read', desc: 'Read a text file with line numbers', args: 'path, offset, limit' },
+  { name: 'write', desc: 'Create or overwrite a file (auto-creating parents)', args: 'path, content' },
+  { name: 'edit', desc: 'Exact byte-for-byte string replacement', args: 'old_string, new_string' },
+  { name: 'ls', desc: 'List directory entries, directories first', args: 'path, limit' },
+  { name: 'grep', desc: 'Regex search over file contents', args: 'pattern, path, glob' },
+  { name: 'find', desc: 'Wildcard search on file names', args: 'pattern, path, limit' },
+  { name: 'bash', desc: 'Execute sh -c with timeout', args: 'command, timeout_ms, cwd' },
+];
+---
+
+<Layout
+  title="rpi — a small, readable AI coding agent for the terminal"
+  description="rpi streams answers from an LLM, executes local tools in your working directory, and persists every turn to an append-only JSONL transcript. Written from scratch in Rust."
+>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <span class="brand-prompt">❯</span> rpi
+      </a>
+      <button
+        class="menu-toggle"
+        type="button"
+        aria-label="Toggle navigation"
+        aria-expanded="false"
+        aria-controls="site-nav"
+      >
+        <span class="bar"></span>
+        <span class="bar"></span>
+        <span class="bar"></span>
+      </button>
+      <nav id="site-nav">
+        <a href="#features">Features</a>
+        <a href="#context">Context</a>
+        <a href="#tools">Tools</a>
+        <a href="#quickstart">Quickstart</a>
+        <a class="btn btn-ghost" href="https://github.com/Neonity2020/rpi">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <p class="eyebrow">Rust · 8k LOC · zero framework</p>
+          <h1>A coding agent you can actually <em>read</em>.</h1>
+          <p class="lede">
+            <code>rpi</code> streams answers from an LLM, executes real tools in your working
+            directory — files, search, shell — and persists every turn to an append-only JSONL
+            transcript. Small enough to understand in an afternoon, capable enough for daily work.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="#quickstart">Get started</a>
+            <a class="btn btn-ghost" href="https://github.com/Neonity2020/rpi/blob/main/CONTRIBUTION.md">
+              Read the internals
+            </a>
+          </div>
+          <pre class="install"><code><span class="dim">$</span> git clone https://github.com/Neonity2020/rpi.git
+<span class="dim">$</span> cargo install --path rpi
+<span class="dim">$</span> rpi</code></pre>
+        </div>
+
+        <div class="terminal" aria-hidden="true">
+          <div class="terminal-bar">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+            <span class="terminal-title">rpi — ~/project</span>
+          </div>
+          <pre class="terminal-body"><code><span class="line dim">rpi 0.1.0 — gpt-4o-mini via openai</span>
+<span class="line dim">cwd /Users/me/project   tools read, write, edit, …</span>
+<span class="line"> </span>
+<span class="line"><span class="prompt">rpi></span><span class="type-target" data-text=" why is the parser test failing?"> why is the parser test failing?</span><span class="cursor">▋</span></span>
+<span class="line"><span class="tool">⏺ grep</span> <span class="dim">&#123;"pattern":"parse_","path":"src"&#125;</span></span>
+<span class="line">  <span class="dim">⎿ src/parser.rs:41:fn parse_header … (3ms)</span></span>
+<span class="line"><span class="tool">⏺ bash</span> <span class="dim">&#123;"command":"cargo test parser"&#125;</span></span>
+<span class="line">  <span class="err">✗ test parser::rejects_empty … FAILED (1.2s)</span></span>
+<span class="line">The failure is an empty-input edge case in</span>
+<span class="line"><span class="ok">parse_header</span>. Here is the fix …</span></code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="strip">
+      <div class="container strip-inner" data-reveal>
+        <span>OpenAI</span><span class="sep">·</span>
+        <span>Anthropic</span><span class="sep">·</span>
+        <span>Xiaomi MiMo</span><span class="sep">·</span>
+        <span>Ollama</span><span class="sep">·</span>
+        <span>LM Studio</span><span class="sep">·</span>
+        <span>any OpenAI-compatible gateway</span>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <p class="eyebrow" data-reveal>Features</p>
+        <h2 data-reveal>Everything a coding agent needs.<br />Nothing it does not.</h2>
+        <div class="grid">
+          {
+            features.map((f, i) => (
+              <article class="card" data-reveal style={`--d: ${i * 90}ms`}>
+                <span class="tag">{f.tag}</span>
+                <h3>{f.title}</h3>
+                <p class="muted">{f.body}</p>
+              </article>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <section id="context" class="section section-alt">
+      <div class="container">
+        <p class="eyebrow" data-reveal>Context governance</p>
+        <h2 data-reveal>Long sessions that never blow the window.</h2>
+        <p class="section-lede muted" data-reveal>
+          <code>rpi</code> budgets system prompts, tool schemas, and conversation tokens with
+          ASCII + CJK-aware estimates, cross-checked against provider-reported
+          <code>input_tokens</code>. When the window fills, three tiers keep working:
+        </p>
+        <div class="tiers">
+          {
+            tiers.map((t, i) => (
+              <article class="tier" data-reveal style={`--d: ${i * 120}ms`}>
+                <span class="tier-n">{t.n}</span>
+                <h3>{t.title}</h3>
+                <p class="muted">{t.body}</p>
+              </article>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <section id="tools" class="section">
+      <div class="container">
+        <p class="eyebrow" data-reveal>Built-in tools</p>
+        <h2 data-reveal>Files, search, and a real shell.</h2>
+        <div class="table-wrap" data-reveal>
+          <table>
+            <thead>
+              <tr><th>Tool</th><th>Purpose</th><th>Key arguments</th></tr>
+            </thead>
+            <tbody>
+              {
+                tools.map((t) => (
+                  <tr>
+                    <td><code>{t.name}</code></td>
+                    <td class="muted">{t.desc}</td>
+                    <td class="args">{t.args}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section section-alt">
+      <div class="container">
+        <p class="eyebrow" data-reveal>Quickstart</p>
+        <h2 data-reveal>Up and running in one minute.</h2>
+        <div class="steps">
+          <article class="step" data-reveal style="--d: 0ms">
+            <span class="step-n">1</span>
+            <div>
+              <h3>Install</h3>
+              <p class="muted">Requires a stable Rust toolchain (Edition 2024, Rust ≥ 1.85).</p>
+              <pre><code><span class="dim">$</span> cargo install --path .</code></pre>
+            </div>
+          </article>
+          <article class="step" data-reveal style="--d: 120ms">
+            <span class="step-n">2</span>
+            <div>
+              <h3>Configure</h3>
+              <p class="muted">Copy the example env file and set your provider key.</p>
+              <pre><code><span class="dim">$</span> cp .env.example .env
+<span class="dim">$</span> $EDITOR .env   <span class="dim"># RPI_PROVIDER / RPI_API_KEY</span></code></pre>
+            </div>
+          </article>
+          <article class="step" data-reveal style="--d: 240ms">
+            <span class="step-n">3</span>
+            <div>
+              <h3>Run</h3>
+              <p class="muted">Drop into the REPL, or script it with one-shot mode.</p>
+              <pre><code><span class="dim">$</span> rpi                          <span class="dim"># interactive REPL</span>
+<span class="dim">$</span> rpi -p "summarise src/lib.rs"  <span class="dim"># one-shot</span>
+<span class="dim">$</span> rpi -r                        <span class="dim"># resume latest session</span></code></pre>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section cta-final">
+      <div class="container cta-inner">
+        <h2 data-reveal>Read the code. Run the code.<br />Own your agent.</h2>
+        <p class="muted" data-reveal style="--d: 120ms">
+          <code>rpi</code> is open source, dependency-light, and documented for contributors.
+        </p>
+        <div class="cta-row center" data-reveal style="--d: 240ms">
+          <a class="btn btn-primary" href="https://github.com/Neonity2020/rpi">Star on GitHub</a>
+          <a class="btn btn-ghost" href="https://github.com/Neonity2020/rpi/blob/main/CONTRIBUTION.md">
+            Contribution guide
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span class="muted">
+        <span class="brand-prompt">❯</span> rpi — a small, readable AI coding agent for the terminal
+      </span>
+      <span class="muted">MIT License · Written from scratch in Rust</span>
+    </div>
+  </footer>
+</Layout>
+
+<style>
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: color-mix(in srgb, var(--bg) 85%, transparent);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .nav-inner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 0.9rem;
+    padding-bottom: 0.9rem;
+  }
+
+  .brand {
+    font-family: var(--mono);
+    font-weight: 700;
+    font-size: 1.15rem;
+    color: var(--text);
+  }
+
+  .brand-prompt {
+    color: var(--accent);
+    margin-right: 0.25rem;
+  }
+
+  nav {
+    display: flex;
+    align-items: center;
+    gap: 1.4rem;
+    font-size: 0.92rem;
+  }
+
+  nav a {
+    color: var(--text-dim);
+  }
+
+  nav a:hover {
+    color: var(--text);
+    text-decoration: none;
+  }
+
+  .hero {
+    position: relative;
+    overflow: hidden;
+    padding: 5.5rem 0 4rem;
+  }
+
+  .hero::before {
+    content: '';
+    position: absolute;
+    inset: -20%;
+    background:
+      radial-gradient(700px 340px at 15% 0%, rgba(45, 212, 191, 0.12), transparent 70%),
+      radial-gradient(700px 340px at 90% 20%, rgba(251, 191, 36, 0.06), transparent 70%);
+    pointer-events: none;
+  }
+
+  .hero-grid {
+    position: relative;
+    z-index: 1;
+  }
+
+  .hero-grid {
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    gap: 3.5rem;
+    align-items: center;
+  }
+
+  h1 {
+    font-size: clamp(2.2rem, 5vw, 3.4rem);
+    font-weight: 800;
+  }
+
+  h1 em {
+    font-style: normal;
+    color: var(--accent);
+  }
+
+  .lede {
+    font-size: 1.13rem;
+    color: var(--text-dim);
+    max-width: 34rem;
+  }
+
+  .cta-row {
+    display: flex;
+    gap: 0.9rem;
+    margin: 1.8rem 0;
+    flex-wrap: wrap;
+  }
+
+  .cta-row.center {
+    justify-content: center;
+  }
+
+  .btn {
+    display: inline-block;
+    padding: 0.7rem 1.4rem;
+    border-radius: 10px;
+    font-weight: 600;
+    font-size: 0.95rem;
+    border: 1px solid var(--border);
+    transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+  }
+
+  .btn:hover {
+    text-decoration: none;
+    transform: translateY(-1px);
+  }
+
+  .btn:active {
+    transform: translateY(0) scale(0.97);
+  }
+
+  .btn-primary {
+    background: var(--accent-strong);
+    color: #06251f;
+    border-color: var(--accent-strong);
+  }
+
+  .btn-primary:hover {
+    background: var(--accent);
+  }
+
+  .btn-ghost:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  pre {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.1rem 1.3rem;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 0.86rem;
+    line-height: 1.7;
+  }
+
+  pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: inherit;
+  }
+
+  .install {
+    max-width: 32rem;
+  }
+
+  .dim {
+    color: var(--text-dim);
+  }
+
+  .ok {
+    color: var(--accent);
+  }
+
+  .err {
+    color: var(--rose);
+  }
+
+  .tool {
+    color: var(--amber);
+  }
+
+  .prompt {
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .terminal {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  }
+
+  .terminal-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.7rem 1rem;
+    background: var(--bg-soft);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--border);
+  }
+
+  .dot:nth-child(1) {
+    background: var(--rose);
+  }
+
+  .dot:nth-child(2) {
+    background: var(--amber);
+  }
+
+  .dot:nth-child(3) {
+    background: var(--accent-strong);
+  }
+
+  .terminal-title {
+    margin-left: 0.7rem;
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: var(--text-dim);
+  }
+
+  .terminal-body {
+    border: none;
+    border-radius: 0;
+    margin: 0;
+  }
+
+  .strip {
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-soft);
+  }
+
+  .strip-inner {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.9rem;
+    justify-content: center;
+    align-items: center;
+    padding: 1.1rem 1.5rem;
+    font-family: var(--mono);
+    font-size: 0.85rem;
+    color: var(--text-dim);
+  }
+
+  .sep {
+    color: var(--border);
+  }
+
+  .section {
+    padding: 5rem 0;
+  }
+
+  .section-alt {
+    background: var(--bg-soft);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .section h2 {
+    font-size: clamp(1.7rem, 3.5vw, 2.4rem);
+    font-weight: 750;
+  }
+
+  .section-lede {
+    max-width: 46rem;
+    font-size: 1.05rem;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 1.25rem;
+    margin-top: 2.5rem;
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 1.6rem;
+    transition: border-color 0.15s ease, transform 0.15s ease;
+  }
+
+  .card:hover {
+    border-color: var(--accent);
+    transform: translateY(-2px);
+  }
+
+  .card h3 {
+    font-size: 1.12rem;
+    margin-bottom: 0.6rem;
+  }
+
+  .tag {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--accent);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 0.15rem 0.7rem;
+    margin-bottom: 0.9rem;
+  }
+
+  .tiers {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 1.25rem;
+    margin-top: 2.5rem;
+    counter-reset: tier;
+  }
+
+  .tier {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 1.6rem;
+  }
+
+  .tier-n {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--amber);
+  }
+
+  .tier h3 {
+    font-size: 1.12rem;
+    margin: 0.6rem 0;
+  }
+
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    margin-top: 2.5rem;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--panel);
+    font-size: 0.93rem;
+  }
+
+  th,
+  td {
+    text-align: left;
+    padding: 0.85rem 1.2rem;
+    border-bottom: 1px solid var(--border);
+  }
+
+  th {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-dim);
+    background: var(--bg-soft);
+  }
+
+  tr:last-child td {
+    border-bottom: none;
+  }
+
+  .args {
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    color: var(--text-dim);
+  }
+
+  .steps {
+    display: grid;
+    gap: 1.5rem;
+    margin-top: 2.5rem;
+    max-width: 46rem;
+  }
+
+  .step {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 1.3rem;
+    align-items: start;
+  }
+
+  .step-n {
+    display: grid;
+    place-items: center;
+    width: 2.3rem;
+    height: 2.3rem;
+    border-radius: 50%;
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    font-family: var(--mono);
+    font-weight: 700;
+  }
+
+  .step h3 {
+    font-size: 1.15rem;
+    margin-bottom: 0.35rem;
+  }
+
+  .step pre {
+    margin-top: 0.8rem;
+  }
+
+  .cta-final {
+    text-align: center;
+  }
+
+  .cta-inner h2 {
+    font-size: clamp(1.9rem, 4vw, 2.8rem);
+  }
+
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 2rem 0;
+    font-size: 0.88rem;
+  }
+
+  .footer-inner {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+  }
+
+  /* ---------- Motion ---------- */
+
+  @keyframes fade-up {
+    from {
+      opacity: 0;
+      transform: translateY(26px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes terminal-in {
+    from {
+      opacity: 0;
+      transform: translateY(32px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes line-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes blink {
+    50% {
+      opacity: 0;
+    }
+  }
+
+  @keyframes drift {
+    from {
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    to {
+      transform: translate3d(2.5%, 3%, 0) scale(1.07);
+    }
+  }
+
+  /* Hero entrance (staggered) */
+  .motion .hero .eyebrow {
+    animation: fade-up 0.7s ease both 0.05s;
+  }
+
+  .motion .hero h1 {
+    animation: fade-up 0.7s ease both 0.15s;
+  }
+
+  .motion .hero .lede {
+    animation: fade-up 0.7s ease both 0.28s;
+  }
+
+  .motion .hero .cta-row {
+    animation: fade-up 0.7s ease both 0.4s;
+  }
+
+  .motion .hero .install {
+    animation: fade-up 0.7s ease both 0.52s;
+  }
+
+  .motion .terminal {
+    animation: terminal-in 0.9s ease both 0.35s;
+  }
+
+  /* Ambient hero glow */
+  .motion .hero::before {
+    animation: drift 18s ease-in-out infinite alternate;
+  }
+
+  /* Terminal line-by-line playback */
+  .motion .terminal .line {
+    animation: line-in 0.45s ease both;
+  }
+
+  .motion .terminal .line:nth-child(1) {
+    animation-delay: 0.35s;
+  }
+
+  .motion .terminal .line:nth-child(2) {
+    animation-delay: 0.6s;
+  }
+
+  .motion .terminal .line:nth-child(3) {
+    animation-delay: 0.85s;
+  }
+
+  .motion .terminal .line:nth-child(4) {
+    animation-delay: 1.1s;
+  }
+
+  .motion .terminal .line:nth-child(5) {
+    animation-delay: 2.1s;
+  }
+
+  .motion .terminal .line:nth-child(6) {
+    animation-delay: 2.3s;
+  }
+
+  .motion .terminal .line:nth-child(7) {
+    animation-delay: 2.5s;
+  }
+
+  .motion .terminal .line:nth-child(8) {
+    animation-delay: 2.7s;
+  }
+
+  .motion .terminal .line:nth-child(9) {
+    animation-delay: 2.9s;
+  }
+
+  .motion .terminal .line:nth-child(10) {
+    animation-delay: 3.1s;
+  }
+
+  .cursor {
+    color: var(--accent);
+    animation: blink 1s step-end infinite;
+  }
+
+  /* Scroll reveal (activated by IntersectionObserver) */
+  .motion [data-reveal] {
+    opacity: 0;
+    transform: translateY(28px);
+    transition:
+      opacity 0.7s ease,
+      transform 0.7s ease;
+    transition-delay: var(--d, 0ms);
+  }
+
+  .motion [data-reveal].revealed {
+    opacity: 1;
+    transform: none;
+  }
+
+  /* ---------- Responsive ---------- */
+
+  .menu-toggle {
+    display: none;
+    flex-direction: column;
+    justify-content: center;
+    gap: 5px;
+    width: 42px;
+    height: 42px;
+    padding: 0 9px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    cursor: pointer;
+  }
+
+  .menu-toggle .bar {
+    display: block;
+    height: 2px;
+    width: 100%;
+    background: var(--text);
+    border-radius: 2px;
+    transition: transform 0.2s ease, opacity 0.2s ease;
+  }
+
+  .menu-toggle[aria-expanded='true'] .bar:nth-child(1) {
+    transform: translateY(7px) rotate(45deg);
+  }
+
+  .menu-toggle[aria-expanded='true'] .bar:nth-child(2) {
+    opacity: 0;
+  }
+
+  .menu-toggle[aria-expanded='true'] .bar:nth-child(3) {
+    transform: translateY(-7px) rotate(-45deg);
+  }
+
+  @media (max-width: 900px) {
+    .hero-grid {
+      grid-template-columns: 1fr;
+      gap: 2.5rem;
+    }
+
+    .hero {
+      padding: 3.5rem 0 3rem;
+    }
+
+    .menu-toggle {
+      display: flex;
+    }
+
+    nav#site-nav {
+      position: absolute;
+      top: calc(100% + 1px);
+      left: 0;
+      right: 0;
+      display: none;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 0.25rem;
+      padding: 0.9rem 1.5rem 1.2rem;
+      background: var(--bg-soft);
+      border-bottom: 1px solid var(--border);
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+    }
+
+    nav#site-nav.open {
+      display: flex;
+    }
+
+    nav#site-nav a {
+      padding: 0.75rem 0.5rem;
+      font-size: 1rem;
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+    }
+
+    nav#site-nav .btn {
+      justify-content: center;
+      margin-top: 0.5rem;
+    }
+
+    .nav-inner {
+      position: relative;
+    }
+
+    .section {
+      padding: 3.5rem 0;
+    }
+
+    .table-wrap table {
+      min-width: 560px;
+    }
+  }
+
+  @media (max-width: 560px) {
+    .container {
+      padding: 0 1.1rem;
+    }
+
+    .hero {
+      padding: 2.6rem 0 2.4rem;
+    }
+
+    h1 {
+      font-size: 2rem;
+    }
+
+    .lede {
+      font-size: 1.02rem;
+    }
+
+    .cta-row .btn {
+      width: 100%;
+      text-align: center;
+    }
+
+    .install {
+      font-size: 0.78rem;
+    }
+
+    .terminal-body {
+      font-size: 0.72rem;
+      padding: 0.9rem 1rem;
+    }
+
+    .strip-inner {
+      gap: 0.55rem;
+      font-size: 0.78rem;
+    }
+
+    .sep {
+      display: none;
+    }
+
+    .step {
+      grid-template-columns: 1fr;
+      gap: 0.6rem;
+    }
+
+    .step pre {
+      font-size: 0.78rem;
+    }
+
+    .footer-inner {
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 0.5rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+
+    .btn,
+    .card,
+    .menu-toggle .bar,
+    [data-reveal] {
+      transition: none !important;
+    }
+
+    .motion [data-reveal] {
+      opacity: 1 !important;
+      transform: none !important;
+    }
+
+    .hero::before,
+    .hero *,
+    .terminal * {
+      animation: none !important;
+    }
+  }
+</style>
+
+<script>
+  // ----- Scroll reveal -----
+  const revealables = document.querySelectorAll('[data-reveal]');
+  if (revealables.length > 0) {
+    if ('IntersectionObserver' in window) {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              entry.target.classList.add('revealed');
+              observer.unobserve(entry.target);
+            }
+          }
+        },
+        { threshold: 0.15, rootMargin: '0px 0px -40px 0px' },
+      );
+      revealables.forEach((el) => observer.observe(el));
+    } else {
+      revealables.forEach((el) => el.classList.add('revealed'));
+    }
+  }
+
+  // ----- Terminal typing effect -----
+  const target = document.querySelector<HTMLElement>('.type-target');
+  if (target && document.documentElement.classList.contains('motion')) {
+    const text = target.dataset.text ?? target.textContent ?? '';
+    target.textContent = '';
+    window.setTimeout(() => {
+      let i = 0;
+      const timer = window.setInterval(() => {
+        target.textContent = text.slice(0, ++i);
+        if (i >= text.length) window.clearInterval(timer);
+      }, 28);
+    }, 1150);
+  }
+
+  // ----- Mobile menu -----
+  const toggle = document.querySelector<HTMLButtonElement>('.menu-toggle');
+  const nav = document.querySelector<HTMLElement>('#site-nav');
+
+  if (toggle && nav) {
+    const closeMenu = () => {
+      nav.classList.remove('open');
+      toggle.setAttribute('aria-expanded', 'false');
+    };
+
+    toggle.addEventListener('click', () => {
+      const open = nav.classList.toggle('open');
+      toggle.setAttribute('aria-expanded', String(open));
+    });
+
+    nav.querySelectorAll('a').forEach((link) => {
+      link.addEventListener('click', closeMenu);
+    });
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeMenu();
+    });
+
+    window.addEventListener('resize', () => {
+      if (window.innerWidth > 900) closeMenu();
+    });
+  }
+</script>
