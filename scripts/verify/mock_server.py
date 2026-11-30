@@ -11,7 +11,7 @@ single run exercises streaming, tool dispatch, the tool-result round-trip and
 session persistence without any network access or API key.
 
 Usage:
-    python3 scripts/mock_server.py --port 8931 [--log /tmp/requests.jsonl]
+    python3 scripts/verify/mock_server.py --port 8931 [--log /tmp/requests.jsonl]
 
 Then:
     RPI_BASE_URL=http://127.0.0.1:8931/v1 RPI_MODEL=mock ./target/debug/rpi -p "hi"
@@ -25,8 +25,16 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 ANSWER = "The fixture file says hello from the mock provider."
+
+
+class MockServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer normally resolves a hostname here. The mock only uses loopback.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def has_tool_result(payload: dict) -> bool:
@@ -228,7 +236,7 @@ def main() -> int:
 
     Handler.log_path = args.log
     Handler.delay = args.delay
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server = MockServer(("127.0.0.1", args.port), Handler)
     print(f"listening on http://127.0.0.1:{server.server_port}", flush=True)
     try:
         server.serve_forever()
