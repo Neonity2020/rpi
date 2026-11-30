@@ -19,6 +19,8 @@ use crate::error::{Error, Result};
 pub const PROVIDER_OPENAI: &str = "openai";
 /// Anthropic Messages API.
 pub const PROVIDER_ANTHROPIC: &str = "anthropic";
+/// Xiaomi MiMo Token Plan (China cluster), speaking the OpenAI protocol.
+pub const PROVIDER_MIMO: &str = "mimo";
 
 /// Runtime configuration for one `rpi` process.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,7 +53,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             provider: PROVIDER_OPENAI.to_string(),
-            model: "gpt-4o-mini".to_string(),
+            // Empty means "use the provider's default model"; see `validate`.
+            model: String::new(),
             base_url: None,
             api_key: None,
             system_prompt: None,
@@ -137,12 +140,16 @@ impl Config {
         if self.api_key.is_some() {
             return;
         }
-        let var = match self.provider.as_str() {
-            PROVIDER_ANTHROPIC => "ANTHROPIC_API_KEY",
-            _ => "OPENAI_API_KEY",
+        let candidates: &[&str] = match self.provider.as_str() {
+            PROVIDER_ANTHROPIC => &["ANTHROPIC_API_KEY"],
+            PROVIDER_MIMO => &["XIAOMI_TOKEN_PLAN_CN_API_KEY", "MIMO_API_KEY"],
+            _ => &["OPENAI_API_KEY"],
         };
-        if let Some(v) = env_nonempty(var) {
-            self.api_key = Some(v);
+        for variable in candidates {
+            if let Some(value) = env_nonempty(variable) {
+                self.api_key = Some(value);
+                return;
+            }
         }
     }
 
@@ -159,18 +166,23 @@ impl Config {
     pub fn validate(&mut self) -> Result<()> {
         self.provider = self.provider.trim().to_ascii_lowercase();
         match self.provider.as_str() {
-            PROVIDER_OPENAI | PROVIDER_ANTHROPIC => {}
+            PROVIDER_OPENAI | PROVIDER_ANTHROPIC | PROVIDER_MIMO => {}
             other => {
                 return Err(Error::Config(format!(
-                    "unknown provider '{other}' (expected '{PROVIDER_OPENAI}' or '{PROVIDER_ANTHROPIC}')"
+                    "unknown provider '{other}' (expected '{PROVIDER_OPENAI}', '{PROVIDER_ANTHROPIC}' or '{PROVIDER_MIMO}')"
                 )));
             }
         }
         if self.model.trim().is_empty() {
-            return Err(Error::Config(
-                "no model configured; set --model, RPI_MODEL, or \"model\" in ~/.rpi/config.json"
-                    .to_string(),
-            ));
+            match default_model(&self.provider) {
+                Some(model) => self.model = model.to_string(),
+                None => {
+                    return Err(Error::Config(
+                        "no model configured; set --model, RPI_MODEL, or \"model\" in ~/.rpi/config.json"
+                            .to_string(),
+                    ));
+                }
+            }
         }
         self.model = self.model.trim().to_string();
         if self.max_tokens == 0 {
@@ -219,7 +231,38 @@ impl Config {
 pub fn default_base_url(provider: &str) -> &'static str {
     match provider {
         PROVIDER_ANTHROPIC => "https://api.anthropic.com/v1",
+        PROVIDER_MIMO => "https://token-plan-cn.xiaomimimo.com/v1",
         _ => "https://api.openai.com/v1",
+    }
+}
+
+/// Default model id for a provider, if one is safe to assume.
+pub fn default_model(provider: &str) -> Option<&'static str> {
+    match provider {
+        PROVIDER_OPENAI => Some("gpt-4o-mini"),
+        PROVIDER_MIMO => Some("mimo-v2.6-pro"),
+        _ => None,
+    }
+}
+
+/// Load `.env` into the process environment.
+///
+/// With `explicit` set, that exact file is required (a missing file is an
+/// error). Otherwise the nearest `.env` walking up from the working directory
+/// is loaded, and a missing file is not an error. Existing environment
+/// variables always win, so a shell `export` beats the file.
+///
+/// Returns the path that was loaded, if any.
+pub fn load_dotenv(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+    if let Some(path) = explicit {
+        dotenvy::from_path(path)
+            .map_err(|e| Error::Config(format!("cannot load env file {}: {e}", path.display())))?;
+        return Ok(Some(path.to_path_buf()));
+    }
+    match dotenvy::dotenv() {
+        Ok(path) => Ok(Some(path)),
+        Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::Config(format!("cannot load .env: {error}"))),
     }
 }
 
@@ -286,6 +329,82 @@ mod tests {
         let mut config = Config::default();
         config.validate().unwrap();
         assert_eq!(config.effective_base_url(), "https://api.openai.com/v1");
+        assert_eq!(config.model, "gpt-4o-mini");
+    }
+
+    #[test]
+    fn mimo_provider_gets_its_own_endpoint_and_default_model() {
+        let mut config = Config {
+            provider: "mimo".into(),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(
+            config.effective_base_url(),
+            "https://token-plan-cn.xiaomimimo.com/v1"
+        );
+        assert_eq!(config.model, "mimo-v2.6-pro");
+    }
+
+    #[test]
+    fn explicit_model_survives_provider_defaults() {
+        let mut config = Config {
+            provider: "mimo".into(),
+            model: "mimo-v2.6-flash".into(),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(config.model, "mimo-v2.6-flash");
+    }
+
+    #[test]
+    fn anthropic_requires_an_explicit_model() {
+        let mut config = Config {
+            provider: "anthropic".into(),
+            ..Config::default()
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("no model configured"), "{err}");
+    }
+
+    #[test]
+    fn dotenv_file_sets_values_without_overriding_them() {
+        let dir = std::env::temp_dir().join(format!("rpi-dotenv-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+
+        // Unique names so parallel tests cannot interfere.
+        let fresh = "RPI_TEST_DOTENV_FRESH";
+        let kept = "RPI_TEST_DOTENV_KEPT";
+        // SAFETY: single-threaded use of these test-only variables.
+        unsafe {
+            std::env::remove_var(fresh);
+            std::env::set_var(kept, "from-shell");
+        }
+        fs::write(
+            &path,
+            format!("{fresh}=from-file\nexport {kept}=from-file\n# comment\n"),
+        )
+        .unwrap();
+
+        let loaded = load_dotenv(Some(&path)).unwrap();
+        assert_eq!(loaded.as_deref(), Some(path.as_path()));
+        assert_eq!(std::env::var(fresh).unwrap(), "from-file");
+        // An existing variable wins over the file.
+        assert_eq!(std::env::var(kept).unwrap(), "from-shell");
+
+        unsafe {
+            std::env::remove_var(fresh);
+            std::env::remove_var(kept);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_explicit_env_file_is_an_error() {
+        let path = std::env::temp_dir().join("rpi-definitely-missing-env-file");
+        let err = load_dotenv(Some(&path)).unwrap_err().to_string();
+        assert!(err.contains("cannot load env file"), "{err}");
     }
 
     #[test]

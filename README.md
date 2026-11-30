@@ -31,7 +31,46 @@ Requires a stable Rust toolchain (edition 2024, Rust ≥ 1.85).
 
 ## Configure
 
-Precedence: CLI flags > environment > `~/.rpi/config.json` > defaults.
+Precedence: CLI flags > real environment variables > `./.env` > `~/.rpi/config.json` > defaults.
+
+### `.env` (recommended)
+
+Copy `.env.example` to `.env` and fill in your key. `rpi` loads the nearest
+`.env` walking up from the working directory before reading configuration, so
+nothing has to be exported. Real environment variables always win over the
+file, and `.env` is gitignored.
+
+```bash
+cp .env.example .env
+$EDITOR .env      # set RPI_API_KEY
+rpi
+```
+
+Explicit file (useful for per-project or per-account configs):
+
+```bash
+rpi --env-file ~/.config/rpi/work.env
+```
+
+### Xiaomi MiMo Token Plan (China subscription)
+
+`provider = mimo` already implies the China cluster endpoint and current model:
+
+```ini
+# .env
+RPI_PROVIDER=mimo
+RPI_API_KEY=tp-...        # Token Plan key (tp-/ttp-), not an sk- pay-as-you-go key
+# RPI_MODEL=mimo-v2.6-flash   # optional: cheaper/faster sibling
+```
+
+This resolves to `https://token-plan-cn.xiaomimimo.com/v1` +
+`mimo-v2.6-pro` (1M context, 128K max output) over the OpenAI-compatible
+protocol. `XIAOMI_TOKEN_PLAN_CN_API_KEY` / `MIMO_API_KEY` are also accepted as
+key fallbacks, matching the Pi ecosystem. Because `mimo` is just the OpenAI
+wire format with defaults, any other OpenAI-compatible endpoint keeps working
+through `RPI_BASE_URL`.
+
+### Shell environment
 
 ```bash
 export RPI_API_KEY=sk-...          # or OPENAI_API_KEY / ANTHROPIC_API_KEY
@@ -56,7 +95,7 @@ Or a config file:
 
 | Variable | Meaning |
 |---|---|
-| `RPI_PROVIDER` | `openai` (any OpenAI-compatible API) or `anthropic` |
+| `RPI_PROVIDER` | `openai` (any OpenAI-compatible API), `anthropic`, or `mimo` (MiMo Token Plan, China) |
 | `RPI_MODEL` | model id, passed through verbatim |
 | `RPI_BASE_URL` | API root **including** the version, e.g. `http://localhost:11434/v1` |
 | `RPI_API_KEY` | key for the configured provider |
@@ -64,6 +103,12 @@ Or a config file:
 | `RPI_ALLOW_SHELL` | set `false` to drop the `bash` tool entirely |
 | `RPI_PROXY` | proxy URL; `RPI_PROXY=` or `none` disables environment proxies |
 | `RPI_CONFIG` | alternate config file path |
+
+Key fallbacks when `RPI_API_KEY` is unset: `OPENAI_API_KEY` (openai),
+`ANTHROPIC_API_KEY` (anthropic), `XIAOMI_TOKEN_PLAN_CN_API_KEY` then
+`MIMO_API_KEY` (mimo). With no model configured, `openai` defaults to
+`gpt-4o-mini` and `mimo` to `mimo-v2.6-pro`; `anthropic` requires an explicit
+model because its catalogue moves quickly.
 
 Local models work through the OpenAI-compatible path:
 
@@ -79,6 +124,7 @@ rpi                          # interactive session (default)
 rpi -p "summarise src/lib.rs"  # one-shot, answer on stdout
 rpi --resume                 # continue the latest session for this directory
 rpi -m claude-sonnet-4-5 --provider anthropic
+rpi --env-file ~/.config/rpi/work.env
 rpi --no-color
 ```
 
@@ -141,14 +187,15 @@ subagents, multi-provider failover, tool-call cancellation mid-flight.
 ## Development
 
 ```bash
-cargo test                 # 66 tests: unit + loopback HTTP end-to-end
+cargo test                 # 71 tests: unit + loopback HTTP end-to-end
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ./scripts/smoke.sh         # drive the real binary against scripts/mock_server.py
 ```
 
-`scripts/mock_server.py` speaks both wire formats with a scripted tool call, so
-the full loop can be exercised without an API key:
+`scripts/smoke.sh` covers both wire formats, session resume, `.env` loading and
+environment precedence using `scripts/mock_server.py`, which speaks both wire
+formats with a scripted tool call. No API key or network is involved:
 
 ```bash
 python3 scripts/mock_server.py --port 8931 &

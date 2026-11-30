@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::{Config, PROVIDER_ANTHROPIC, PROVIDER_OPENAI};
+use crate::config::{Config, PROVIDER_ANTHROPIC, PROVIDER_MIMO, PROVIDER_OPENAI};
 use crate::error::{Error, Result};
 use crate::model::{ContentBlock, Message, Usage};
 
@@ -74,7 +74,7 @@ pub trait Provider {
 /// Construct the configured provider.
 pub fn build(config: &Config) -> Result<Box<dyn Provider>> {
     match config.provider.as_str() {
-        PROVIDER_OPENAI => Ok(Box::new(openai::OpenAiProvider::new(config)?)),
+        PROVIDER_OPENAI | PROVIDER_MIMO => Ok(Box::new(openai::OpenAiProvider::new(config)?)),
         PROVIDER_ANTHROPIC => Ok(Box::new(anthropic::AnthropicProvider::new(config)?)),
         other => Err(Error::Config(format!("unsupported provider '{other}'"))),
     }

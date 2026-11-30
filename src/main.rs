@@ -5,7 +5,7 @@
 //! visible in one screen of source.
 
 use rpi::agent::AgentSettings;
-use rpi::config::Config;
+use rpi::config::{self, Config};
 use rpi::error::{Error, Result};
 use rpi::{
     Agent, PlainUi, Session, StreamUi, Style, ToolContext, ToolRegistry, Ui, interactive, provider,
@@ -21,6 +21,7 @@ struct Cli {
     version: bool,
     model: Option<String>,
     provider: Option<String>,
+    env_file: Option<String>,
     prompt: Vec<String>,
 }
 
@@ -40,6 +41,14 @@ fn run() -> Result<()> {
     if cli.version {
         println!("rpi {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    // `.env` is loaded before configuration so RPI_* keys work from the file.
+    let env_file = config::load_dotenv(cli.env_file.as_deref().map(std::path::Path::new))?;
+    if cli.env_file.is_some() {
+        if let Some(path) = &env_file {
+            eprintln!("rpi: loaded env from {}", path.display());
+        }
     }
 
     let cwd = std::env::current_dir()?;
@@ -129,6 +138,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
             "--no-color" => cli.no_color = true,
             "-m" | "--model" => cli.model = Some(next_value(&mut args, &arg)?),
             "--provider" => cli.provider = Some(next_value(&mut args, &arg)?),
+            "--env-file" => cli.env_file = Some(next_value(&mut args, &arg)?),
             "--" => {
                 cli.prompt.extend(args);
                 break;
@@ -166,13 +176,15 @@ OPTIONS:
     -p, --print                one-shot mode (also implied by a bare prompt)
     -r, --resume               resume the most recent session for this directory
     -m, --model <MODEL>        model id (overrides config/env)
-        --provider <NAME>      openai | anthropic
+        --provider <NAME>      openai | anthropic | mimo
+        --env-file <PATH>      load variables from this file instead of ./.env
         --no-color             disable ANSI colours
     -h, --help                 show this help
     -V, --version              print the version
 
-CONFIGURATION (precedence: flags > env > ~/.rpi/config.json > defaults):
-    RPI_PROVIDER      openai | anthropic
+CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
+    RPI_PROVIDER      openai | anthropic | mimo
+                      (mimo = Xiaomi MiMo Token Plan, China cluster)
     RPI_MODEL         model id
     RPI_BASE_URL      API root including the version, e.g. http://localhost:11434/v1
     RPI_API_KEY       key for the configured provider
@@ -183,12 +195,23 @@ CONFIGURATION (precedence: flags > env > ~/.rpi/config.json > defaults):
     RPI_ALLOW_SHELL   true/false, default true
     RPI_CONFIG        alternate config file path
 
-    Fallback keys: OPENAI_API_KEY (openai), ANTHROPIC_API_KEY (anthropic).
+    Fallback keys: OPENAI_API_KEY (openai), ANTHROPIC_API_KEY (anthropic),
+    XIAOMI_TOKEN_PLAN_CN_API_KEY or MIMO_API_KEY (mimo).
+
+DOTENV:
+    rpi reads the nearest .env walking up from the working directory, then
+    lets real environment variables win over it. Use --env-file PATH to pin an
+    exact file. Put secrets in .env (already gitignored), never in Cargo.toml.
 
 EXAMPLES:
     RPI_API_KEY=sk-... rpi
     rpi --provider anthropic -m claude-sonnet-4-5
     RPI_BASE_URL=http://localhost:11434/v1 RPI_MODEL=qwen3 rpi   # Ollama
+
+    # MiMo Token Plan via .env:
+    #   RPI_PROVIDER=mimo
+    #   RPI_API_KEY=tp-...
+    # then simply: rpi
     rpi -p \"summarise the failing test in src/lib.rs\"
 
 SESSIONS:
