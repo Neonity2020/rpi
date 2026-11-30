@@ -1,0 +1,197 @@
+//! Command-line entry point.
+//!
+//! Deliberately hand-rolled parsing: the flag set is small, and keeping it
+//! dependency-free means `--help` works in a baseline build and every option is
+//! visible in one screen of source.
+
+use rpi::agent::AgentSettings;
+use rpi::config::Config;
+use rpi::error::{Error, Result};
+use rpi::{
+    Agent, PlainUi, Session, StreamUi, Style, ToolContext, ToolRegistry, Ui, interactive, provider,
+    ui,
+};
+
+#[derive(Default, Debug)]
+struct Cli {
+    print: bool,
+    resume: bool,
+    no_color: bool,
+    help: bool,
+    version: bool,
+    model: Option<String>,
+    provider: Option<String>,
+    prompt: Vec<String>,
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("rpi: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = parse_args(std::env::args().skip(1))?;
+    if cli.help {
+        print!("{HELP}");
+        return Ok(());
+    }
+    if cli.version {
+        println!("rpi {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    let cwd = std::env::current_dir()?;
+    let mut config = Config::load()?;
+    if let Some(model) = cli.model.clone() {
+        config.model = model;
+    }
+    if let Some(provider) = cli.provider.clone() {
+        config.provider = provider;
+    }
+    config.validate()?;
+
+    if config.api_key.is_none() {
+        eprintln!(
+            "rpi: no API key configured; sending unauthenticated requests to {} \
+             (fine for local servers, otherwise set RPI_API_KEY or ANTHROPIC_API_KEY/OPENAI_API_KEY)",
+            config.effective_base_url()
+        );
+    }
+
+    let provider = provider::build(&config)?;
+    let tools = ToolRegistry::builtin(config.allow_shell);
+    let settings = AgentSettings::from_config(&config, &cwd);
+    let context = ToolContext::new(&cwd, config.allow_shell);
+    let mut agent = Agent::new(provider, tools, settings, context);
+
+    let (mut session, mut persisted) = if cli.resume {
+        match Session::load_latest(&cwd)? {
+            Some((session, messages)) => {
+                let count = messages.len();
+                agent.set_messages(messages);
+                (session, count)
+            }
+            None => (Session::create(&cwd, &config.model)?, 0),
+        }
+    } else {
+        (Session::create(&cwd, &config.model)?, 0)
+    };
+
+    let prompt = cli.prompt.join(" ");
+    if prompt.trim().is_empty() && !cli.print {
+        // Interactive mode.
+        let mut stream_ui = StreamUi::new(Style::detect(cli.no_color));
+        return interactive::run(
+            &mut agent,
+            &mut session,
+            &mut stream_ui,
+            &config,
+            &mut persisted,
+        );
+    }
+
+    if prompt.trim().is_empty() {
+        return Err(Error::Config(
+            "no prompt provided; pass text after -p or run rpi without arguments for interactive mode"
+                .to_string(),
+        ));
+    }
+
+    // One-shot mode: answer on stdout, tool activity on stderr.
+    let mut plain_ui = PlainUi::new(Style::detect(cli.no_color));
+    let snapshot = agent.messages().len();
+    let report = agent.run_turn(&prompt, &mut plain_ui)?;
+    session.append_all(&agent.messages()[snapshot..])?;
+    if report.text.trim().is_empty() {
+        plain_ui.on_notice("(model returned no text)");
+    }
+    plain_ui.on_notice(&format!(
+        "· {} step{} · {} tokens · {}",
+        report.steps,
+        if report.steps == 1 { "" } else { "s" },
+        report.usage.total(),
+        ui::format_duration(report.elapsed)
+    ));
+    Ok(())
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
+    let mut cli = Cli::default();
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => cli.help = true,
+            "-V" | "--version" => cli.version = true,
+            "-p" | "--print" => cli.print = true,
+            "--resume" | "-r" => cli.resume = true,
+            "--no-color" => cli.no_color = true,
+            "-m" | "--model" => cli.model = Some(next_value(&mut args, &arg)?),
+            "--provider" => cli.provider = Some(next_value(&mut args, &arg)?),
+            "--" => {
+                cli.prompt.extend(args);
+                break;
+            }
+            other if other.starts_with('-') && other.len() > 1 => {
+                return Err(Error::Config(format!(
+                    "unknown option '{other}' (see --help)"
+                )));
+            }
+            other => cli.prompt.push(other.to_string()),
+        }
+    }
+    Ok(cli)
+}
+
+fn next_value(
+    args: &mut std::iter::Peekable<impl Iterator<Item = String>>,
+    flag: &str,
+) -> Result<String> {
+    match args.next() {
+        Some(value) if !value.starts_with('-') || value == "-" => Ok(value),
+        _ => Err(Error::Config(format!("option '{flag}' requires a value"))),
+    }
+}
+
+const HELP: &str = "\
+rpi — a small, readable AI coding agent
+
+USAGE:
+    rpi                        interactive session in the current directory
+    rpi -p \"<prompt>\"          one-shot answer on stdout
+    rpi --resume               continue the latest session for this directory
+
+OPTIONS:
+    -p, --print                one-shot mode (also implied by a bare prompt)
+    -r, --resume               resume the most recent session for this directory
+    -m, --model <MODEL>        model id (overrides config/env)
+        --provider <NAME>      openai | anthropic
+        --no-color             disable ANSI colours
+    -h, --help                 show this help
+    -V, --version              print the version
+
+CONFIGURATION (precedence: flags > env > ~/.rpi/config.json > defaults):
+    RPI_PROVIDER      openai | anthropic
+    RPI_MODEL         model id
+    RPI_BASE_URL      API root including the version, e.g. http://localhost:11434/v1
+    RPI_API_KEY       key for the configured provider
+    RPI_MAX_TOKENS    default 8192
+    RPI_TEMPERATURE   default 0.2
+    RPI_MAX_STEPS     provider round-trips per turn, default 32
+    RPI_TIMEOUT_SECS  HTTP read timeout, default 300
+    RPI_ALLOW_SHELL   true/false, default true
+    RPI_CONFIG        alternate config file path
+
+    Fallback keys: OPENAI_API_KEY (openai), ANTHROPIC_API_KEY (anthropic).
+
+EXAMPLES:
+    RPI_API_KEY=sk-... rpi
+    rpi --provider anthropic -m claude-sonnet-4-5
+    RPI_BASE_URL=http://localhost:11434/v1 RPI_MODEL=qwen3 rpi   # Ollama
+    rpi -p \"summarise the failing test in src/lib.rs\"
+
+SESSIONS:
+    Transcripts are appended to ~/.rpi/sessions/<cwd-slug>/<timestamp>.jsonl.
+    Inside the REPL: /help, /model, /tools, /usage, /clear, /exit.
+";
