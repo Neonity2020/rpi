@@ -26,6 +26,8 @@ pub enum Error {
     Tool(String),
     /// Session persistence failure.
     Session(String),
+    /// The user interrupted the current turn (Ctrl+C).
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -38,6 +40,7 @@ impl fmt::Display for Error {
             Error::Provider(m) => write!(f, "provider error: {m}"),
             Error::Tool(m) => write!(f, "tool error: {m}"),
             Error::Session(m) => write!(f, "session error: {m}"),
+            Error::Cancelled => write!(f, "interrupted by the user"),
         }
     }
 }

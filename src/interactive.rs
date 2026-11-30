@@ -5,6 +5,7 @@
 //! transcript entries. Ctrl+C cancels the prompt, Ctrl+D exits.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
@@ -14,6 +15,9 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::session::Session;
 use crate::ui::{StreamUi, Ui, format_duration};
+
+/// Two Ctrl+C presses within this window at the prompt exit the REPL.
+const QUIT_INTERRUPT_WINDOW: Duration = Duration::from_secs(2);
 
 /// Path of the persistent input history file.
 fn history_path() -> Option<PathBuf> {
@@ -44,10 +48,12 @@ pub fn run(
     }
 
     banner(agent, session, ui, config, *persisted);
+    let mut last_interrupt: Option<Instant> = None;
 
     loop {
         match editor.readline("rpi> ") {
             Ok(line) => {
+                last_interrupt = None;
                 let text = line.trim().to_string();
                 if text.is_empty() {
                     continue;
@@ -62,7 +68,18 @@ pub fn run(
                 run_prompt(&text, agent, session, ui, persisted);
             }
             Err(ReadlineError::Interrupted) => {
+                // First Ctrl+C clears the line; a quick second one quits, the
+                // same convention as a shell or the Python REPL.
+                let now = Instant::now();
+                let quitting = last_interrupt
+                    .is_some_and(|previous| now.duration_since(previous) < QUIT_INTERRUPT_WINDOW);
+                last_interrupt = Some(now);
+                if quitting {
+                    println!();
+                    break;
+                }
                 println!();
+                ui.on_notice("Ctrl+C again within 2s to exit (Ctrl+D quits immediately)");
                 continue;
             }
             Err(ReadlineError::Eof) => break,
@@ -121,7 +138,6 @@ fn run_prompt(
     ui: &mut StreamUi,
     persisted: &mut usize,
 ) {
-    let snapshot = agent.messages().len();
     match agent.run_turn(text, ui) {
         Ok(report) => {
             for message in &agent.messages()[*persisted..] {
@@ -141,11 +157,9 @@ fn run_prompt(
                 format_duration(report.elapsed)
             ));
         }
-        Err(e) => {
-            // Roll back so the next request never contains a dangling tool_use.
-            agent.truncate_messages(snapshot);
-            ui.on_notice(&format!("error: {e}"));
-        }
+        // The agent already rolled the transcript back for this turn.
+        Err(Error::Cancelled) => ui.on_notice("interrupted; nothing was sent to the model"),
+        Err(e) => ui.on_notice(&format!("error: {e}")),
     }
 }
 
@@ -242,7 +256,10 @@ commands:
   /exit, /quit       leave rpi
 
 prompting:
-  Enter sends one message. Ctrl+C clears the current line, Ctrl+D exits.
+  Enter sends one message.
+  Ctrl+C while the model is answering interrupts that turn and keeps rpi alive.
+  Ctrl+C at the prompt clears the line; press it twice within 2s to exit.
+  Ctrl+D exits immediately.
   Single-line editor with history (~/.rpi/history.txt); use ↑/↓ to recall.
 ";
 
@@ -265,7 +282,7 @@ mod tests {
         fn stream(
             &self,
             _request: &ChatRequest<'_>,
-            _sink: &mut dyn FnMut(StreamEvent),
+            _sink: &mut dyn FnMut(StreamEvent) -> bool,
         ) -> Result<StreamOutcome> {
             Ok(StreamOutcome {
                 blocks: vec![ContentBlock::text("ok")],
@@ -296,7 +313,7 @@ mod tests {
         };
         let settings = AgentSettings::from_config(&config, ws.path());
         let mut agent = Agent::new(
-            Box::new(DummyProvider),
+            std::sync::Arc::new(DummyProvider),
             ToolRegistry::builtin(false),
             settings,
             ToolContext::new(ws.path(), false),

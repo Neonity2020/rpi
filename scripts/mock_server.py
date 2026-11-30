@@ -23,6 +23,7 @@ import argparse
 import json
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ANSWER = "The fixture file says hello from the mock provider."
@@ -44,6 +45,7 @@ def has_tool_result(payload: dict) -> bool:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     log_path: str | None = None
+    delay: float = 0.0
     lock = threading.Lock()
 
     def _record(self, path: str, payload: dict, headers) -> None:
@@ -60,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("connection", "close")
         self.end_headers()
         for chunk in chunks:
+            if Handler.delay:
+                time.sleep(Handler.delay)
             self.wfile.write(chunk.encode())
             self.wfile.flush()
         self.close_connection = True
@@ -217,9 +221,13 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--log", default=None)
+    parser.add_argument(
+        "--delay", type=float, default=0.0, help="seconds to stall before each SSE chunk"
+    )
     args = parser.parse_args()
 
     Handler.log_path = args.log
+    Handler.delay = args.delay
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"listening on http://127.0.0.1:{server.server_port}", flush=True)
     try:

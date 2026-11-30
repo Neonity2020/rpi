@@ -4,12 +4,15 @@
 //! dependency-free means `--help` works in a baseline build and every option is
 //! visible in one screen of source.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use rpi::agent::AgentSettings;
 use rpi::config::{self, Config};
 use rpi::error::{Error, Result};
 use rpi::{
-    Agent, PlainUi, Session, StreamUi, Style, ToolContext, ToolRegistry, Ui, interactive, provider,
-    ui,
+    Agent, PlainUi, Provider, Session, StreamUi, Style, ToolContext, ToolRegistry, Ui, interactive,
+    provider, ui,
 };
 
 #[derive(Default, Debug)]
@@ -27,8 +30,14 @@ struct Cli {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("rpi: {error}");
-        std::process::exit(1);
+        let code = if matches!(error, rpi::Error::Cancelled) {
+            eprintln!("rpi: {error}");
+            130
+        } else {
+            eprintln!("rpi: {error}");
+            1
+        };
+        std::process::exit(code);
     }
 }
 
@@ -77,11 +86,20 @@ fn run() -> Result<()> {
         );
     }
 
-    let provider = provider::build(&config)?;
+    let provider: Arc<dyn Provider> = provider::build(&config)?.into();
     let tools = ToolRegistry::builtin(config.allow_shell);
     let settings = AgentSettings::from_config(&config, &cwd);
     let context = ToolContext::new(&cwd, config.allow_shell);
     let mut agent = Agent::new(provider, tools, settings, context);
+
+    // Ctrl+C must interrupt the in-flight request instead of killing rpi. The
+    // handler only flips an atomic flag; the agent loop polls it every 25ms.
+    // At the prompt, rustyline reads Ctrl+C as a key press, so this handler is
+    // not involved in the double-press quit path.
+    let cancel = agent.cancel_handle();
+    if let Err(error) = ctrlc::set_handler(move || cancel.store(true, Ordering::SeqCst)) {
+        eprintln!("rpi: warning: cannot install Ctrl+C handler: {error}");
+    }
 
     if interactive_mode {
         let (mut session, mut persisted) = if cli.resume {

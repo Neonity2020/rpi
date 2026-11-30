@@ -1,10 +1,8 @@
 # rpi
 
-A small, readable AI coding agent for the terminal, written from scratch in
-Rust. `rpi` streams an answer from an LLM, runs tools in your working directory
-(files, search, shell), and persists every turn to a JSONL transcript.
+A small, readable AI coding agent for the terminal, written from scratch in Rust. `rpi` streams answers from an LLM, executes local tools in your working directory (files, search, shell), and persists every turn to an append-only JSONL transcript.
 
-```
+```text
 $ rpi
 rpi 0.1.0 — gpt-4o-mini via openai
 cwd /Users/me/project   tools read, write, edit, ls, grep, find, bash
@@ -13,72 +11,98 @@ type /help for commands, Ctrl+D to exit
 
 rpi> why is the parser test failing?
 ⏺ grep {"pattern":"parse_","path":"src"}
-  ⎿ grep: src/parser.rs:41:fn parse_header ...
+  ⎿ grep: src/parser.rs:41:fn parse_header ... (3ms)
 ⏺ bash {"command":"cargo test parser"}
-  ⎿ bash: test parser::rejects_empty ... FAILED (1.2s)
+  ✗ bash: test parser::rejects_empty ... FAILED (1.2s)
 The failure is …
 ```
 
-## Install
+See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals or contribute changes.
+
+## Features
+
+- **Minimal & self-contained**: only 6 direct crate dependencies (`ureq` with `rustls`, `serde`, `serde_json`, `regex`, `rustyline`, `dotenvy`)—no OpenSSL system dependency and a ~3.8 MB release binary.
+- **Multi-provider streaming**: speaks OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo Token Plan over SSE, with automatic non-streaming JSON fallback.
+- **Built-in coding tools**: `read`, `write`, `edit`, `ls`, `grep`, `find`, and `bash`, with argument validation and panic containment.
+- **Resumable transcripts**: every message and tool call/result is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be resumed with `--resume`.
+- **Interactive & scriptable**: rich streaming REPL (`StreamUi`) or pipe-friendly one-shot mode (`PlainUi` writing assistant output to stdout and diagnostics to stderr).
+
+## Installation
+
+Requires a stable Rust toolchain (Edition 2024, Rust ≥ 1.85).
 
 ```bash
+git clone https://github.com/Neonity2020/rpi.git
 cd rpi
 cargo build --release          # binary at target/release/rpi
 cargo install --path .         # or install into ~/.cargo/bin/rpi
 ```
 
-Requires a stable Rust toolchain (edition 2024, Rust ≥ 1.85).
+## Configuration
 
-## Configure
+Precedence (highest to lowest):
 
-Precedence: CLI flags > real environment variables > `./.env` > `~/.rpi/config.json` > defaults.
+1. **CLI flags** (`--provider`, `--model`, `--env-file`)
+2. **Process environment variables** (`RPI_*` and provider fallback keys)
+3. **`.env` file** (nearest `.env` walking up from the working directory, or `--env-file <PATH>`)
+4. **Config file** (`$RPI_CONFIG` or `~/.rpi/config.json`)
+5. **Built-in defaults**
+
+> Provider-specific API key fallbacks (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XIAOMI_TOKEN_PLAN_CN_API_KEY`, `MIMO_API_KEY`) are resolved **after** CLI `--provider` overrides are applied, so passing `--provider anthropic` selects `ANTHROPIC_API_KEY` even if `OPENAI_API_KEY` is also exported.
 
 ### `.env` (recommended)
 
-Copy `.env.example` to `.env` and fill in your key. `rpi` loads the nearest
-`.env` walking up from the working directory before reading configuration, so
-nothing has to be exported. Real environment variables always win over the
-file, and `.env` is gitignored.
+Copy `.env.example` to `.env` and fill in your key. `.env` is gitignored, and existing shell environment variables always take precedence over `.env`.
 
 ```bash
 cp .env.example .env
-$EDITOR .env      # set RPI_API_KEY
+$EDITOR .env      # set RPI_PROVIDER / RPI_API_KEY
 rpi
 ```
 
-Explicit file (useful for per-project or per-account configs):
+To pin a specific file per project or account:
 
 ```bash
 rpi --env-file ~/.config/rpi/work.env
 ```
 
-### Xiaomi MiMo Token Plan (China subscription)
+### Providers & Examples
 
-`provider = mimo` already implies the China cluster endpoint and current model:
+**OpenAI** (default provider, defaults to `gpt-4o-mini`):
+
+```bash
+export RPI_API_KEY=sk-...          # or OPENAI_API_KEY
+rpi
+```
+
+**Anthropic** (requires an explicit model):
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+rpi --provider anthropic -m claude-sonnet-4-5
+```
+
+**Xiaomi MiMo Token Plan (China cluster)**:
 
 ```ini
 # .env
 RPI_PROVIDER=mimo
-RPI_API_KEY=tp-...        # Token Plan key (tp-/ttp-), not an sk- pay-as-you-go key
-# RPI_MODEL=mimo-v2.6-flash   # optional: cheaper/faster sibling
+RPI_API_KEY=tp-...                 # Token Plan key (tp-/ttp-), not an sk- pay-as-you-go key
+# RPI_MODEL=mimo-v2.6-flash        # optional: defaults to mimo-v2.6-pro
 ```
 
-This resolves to `https://token-plan-cn.xiaomimimo.com/v1` +
-`mimo-v2.6-pro` (1M context, 128K max output) over the OpenAI-compatible
-protocol. `XIAOMI_TOKEN_PLAN_CN_API_KEY` / `MIMO_API_KEY` are also accepted as
-key fallbacks, matching the Pi ecosystem. Because `mimo` is just the OpenAI
-wire format with defaults, any other OpenAI-compatible endpoint keeps working
-through `RPI_BASE_URL`.
+`mimo` resolves to `https://token-plan-cn.xiaomimimo.com/v1` and `mimo-v2.6-pro` over the OpenAI-compatible protocol. `XIAOMI_TOKEN_PLAN_CN_API_KEY` and `MIMO_API_KEY` are also accepted as key fallbacks.
 
-### Shell environment
+**Local models (Ollama / LM Studio)**:
 
 ```bash
-export RPI_API_KEY=sk-...          # or OPENAI_API_KEY / ANTHROPIC_API_KEY
-export RPI_MODEL=gpt-4o-mini
-rpi
+RPI_BASE_URL=http://localhost:11434/v1 RPI_MODEL=qwen3 rpi      # Ollama
+RPI_BASE_URL=http://localhost:1234/v1  RPI_MODEL=local rpi      # LM Studio
 ```
 
-Or a config file:
+### JSON Config File
+
+Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$RPI_CONFIG`):
 
 ```json
 {
@@ -93,113 +117,131 @@ Or a config file:
 }
 ```
 
-| Variable | Meaning |
+### Environment Variables
+
+| Variable | Description |
 |---|---|
-| `RPI_PROVIDER` | `openai` (any OpenAI-compatible API), `anthropic`, or `mimo` (MiMo Token Plan, China) |
-| `RPI_MODEL` | model id, passed through verbatim |
-| `RPI_BASE_URL` | API root **including** the version, e.g. `http://localhost:11434/v1` |
-| `RPI_API_KEY` | key for the configured provider |
-| `RPI_MAX_TOKENS`, `RPI_TEMPERATURE`, `RPI_MAX_STEPS`, `RPI_TIMEOUT_SECS` | generation limits |
-| `RPI_ALLOW_SHELL` | set `false` to drop the `bash` tool entirely |
-| `RPI_PROXY` | proxy URL; `RPI_PROXY=` or `none` disables environment proxies |
-| `RPI_CONFIG` | alternate config file path |
+| `RPI_PROVIDER` | `openai` (any OpenAI-compatible API), `anthropic`, or `mimo` |
+| `RPI_MODEL` | Model identifier passed verbatim to the provider |
+| `RPI_BASE_URL` | API root **including** the version segment (e.g. `http://localhost:11434/v1`) |
+| `RPI_API_KEY` | API key for the active provider |
+| `RPI_SYSTEM_PROMPT` | Override the built-in system prompt |
+| `RPI_MAX_TOKENS` | Max output tokens per request (default `8192`) |
+| `RPI_TEMPERATURE` | Sampling temperature in `0.0..=2.0` (default `0.2`) |
+| `RPI_MAX_STEPS` | Max provider round-trips per turn, clamped `1..=512` (default `32`) |
+| `RPI_TIMEOUT_SECS` | HTTP response/read timeout in seconds, clamped `1..=3600` (default `300`) |
+| `RPI_ALLOW_SHELL` | `true`/`false` (default `true`); set `false` to drop the `bash` tool |
+| `RPI_PROXY` | Proxy URL; empty (`RPI_PROXY=`), `none`, or `off` disables environment proxies |
+| `RPI_CONFIG` | Alternate JSON config file path (overrides `~/.rpi/config.json`) |
+| `NO_COLOR` | Disable ANSI colors when set |
 
-Key fallbacks when `RPI_API_KEY` is unset: `OPENAI_API_KEY` (openai),
-`ANTHROPIC_API_KEY` (anthropic), `XIAOMI_TOKEN_PLAN_CN_API_KEY` then
-`MIMO_API_KEY` (mimo). With no model configured, `openai` defaults to
-`gpt-4o-mini` and `mimo` to `mimo-v2.6-pro`; `anthropic` requires an explicit
-model because its catalogue moves quickly.
-
-Local models work through the OpenAI-compatible path:
-
-```bash
-RPI_BASE_URL=http://localhost:11434/v1 RPI_MODEL=qwen3 rpi      # Ollama
-RPI_BASE_URL=http://localhost:1234/v1  RPI_MODEL=local rpi      # LM Studio
-```
+Fallback key lookup when `RPI_API_KEY` and `config.json` `api_key` are unset: `OPENAI_API_KEY` (`openai`), `ANTHROPIC_API_KEY` (`anthropic`), `XIAOMI_TOKEN_PLAN_CN_API_KEY` then `MIMO_API_KEY` (`mimo`).
 
 ## Usage
 
 ```bash
-rpi                          # interactive session (default)
-rpi -p "summarise src/lib.rs"  # one-shot, answer on stdout
-rpi --resume                 # continue the latest session for this directory
+rpi                                     # interactive REPL (default)
+rpi -p "summarise src/lib.rs"           # one-shot mode, answer on stdout
+rpi -r                                  # resume the latest session for this directory
 rpi -m claude-sonnet-4-5 --provider anthropic
-rpi --env-file ~/.config/rpi/work.env
-rpi --no-color
+rpi --model=gpt-4o-mini --env-file=~/.config/rpi/work.env
+rpi --no-color -p "list exported types"
+rpi -- --flag-like-prompt-text
 ```
 
-Slash commands inside the REPL: `/help`, `/model [name]`, `/tools`,
-`/session`, `/usage`, `/system`, `/config`, `/clear`, `/exit`.
-Ctrl+C clears the current input line, Ctrl+D exits, ↑/↓ walk the history in
+All value flags (`-m`/`--model`, `--provider`, `--env-file`) accept both `--flag value` and `--flag=value` syntax. Use `-V`/`--version` for the version and `-h`/`--help` for CLI help. In one-shot mode, new session files are only created after a turn completes successfully so failed calls never hijack `--resume`.
+
+### Interactive REPL Commands
+
+| Command | Action |
+|---|---|
+| `/help` (`/?`) | Show REPL commands and keybindings |
+| `/model [name]` | Show or switch the active model for this session |
+| `/tools` | List enabled tools |
+| `/session` | Show the current session file path and message count |
+| `/usage` (`/tokens`) | Show cumulative token usage and estimated context size |
+| `/system` | Print the active system prompt |
+| `/config` | Show effective configuration (with API key masked) and config path |
+| `/clear` | Reset conversation state and start a new session file |
+| `/exit` (`/quit`, `/q`) | Exit `rpi` |
+
+`Ctrl+C` has two distinct jobs:
+
+| Where | First `Ctrl+C` | Second `Ctrl+C` |
+|---|---|---|
+| While the model is answering | aborts that turn (tools, transcript entry and session write are discarded), rpi stays alive | — |
+| At the prompt | clears the current line and hints once | within 2s exits rpi |
+
+`Ctrl+D` exits immediately. `↑`/`↓` walk persistent input history stored in
 `~/.rpi/history.txt`.
 
-## Tools
+Interruption is cooperative: the request runs on a worker thread and the REPL
+polls a cancellation flag every 25 ms, so returning to the prompt is immediate
+even if the server is silent. The detached worker then stops at its next event
+(or at the HTTP read timeout) without blocking the next turn.
 
-| Tool | Purpose |
-|---|---|
-| `read` | read a file with line numbers (`offset`, `limit`) |
-| `write` | create/overwrite a file, creating parent directories |
-| `edit` | replace an exact string (unique match unless `replace_all`) |
-| `ls` | list a directory, directories first |
-| `grep` | regex search over file contents (`glob`, `ignore_case`, `max_results`) |
-| `find` | glob match on file names |
-| `bash` | run `sh -c` with a timeout; stdout/stderr and exit code are returned |
+## Built-in Tools
 
-Safety properties worth knowing:
+| Tool | Purpose | Key Arguments |
+|---|---|---|
+| `read` | Read a text file with line numbers | `path`, `offset`, `limit` |
+| `write` | Create or overwrite a file (auto-creating parents) | `path`, `content` |
+| `edit` | Exact byte-for-byte string replacement | `path`, `old_string`, `new_string`, `replace_all` |
+| `ls` | List directory entries (directories first) | `path`, `limit` |
+| `grep` | Regex search over file contents | `pattern`, `path`, `glob`, `ignore_case`, `max_results` |
+| `find` | Wildcard (`*`, `?`) search on file names | `pattern`, `path`, `limit` |
+| `bash` | Execute `sh -c` (`cmd /C` on Windows) with timeout | `command`, `timeout_ms`, `cwd` |
 
-- tool arguments are validated and failures come back to the model as tool
-  errors, so a bad call self-corrects instead of aborting the turn;
-- a panicking tool is caught and reported, never fatal;
-- `grep`/`find` skip `.git`, `node_modules`, `target` and similar directories,
-  ignore symlinked directories (no cycles), and skip binary files;
-- tool output is clipped head-and-tail (32 KiB) before it reaches the model;
-- `bash` output is drained concurrently (no pipe deadlock) and the process is
-  killed at the deadline. Descendants of the shell are not reaped;
-- `allow_shell: false` removes the `bash` tool from the schema entirely (file
-  `write`/`edit` tools remain available; `read`/`write`/`edit` operate with the
-  user's normal filesystem permissions and are not confined to `cwd`).
+### Safety & Reliability Properties
 
-## How it works
+- **Self-correcting tool errors**: invalid arguments, missing files, or ambiguous edits return structured `is_error: true` tool results so the model can recover without aborting the turn.
+- **Panic containment**: `ToolRegistry::run` wraps tool execution in `catch_unwind` and converts panics into tool errors.
+- **Bounded outputs**: every tool result is clipped head-and-tail to `32 KiB` (`MAX_TOOL_OUTPUT`) before reaching the model.
+- **Safe search & edits**: `grep` and `find` skip `.git`, `node_modules`, `target`, and other build directories, ignore symlinks (preventing cycles), and skip binary files; `edit` enforces strict UTF-8 so non-UTF-8 files are never silently corrupted.
+- **Deadlock-free shell execution**: `bash` drains stdout and stderr concurrently on background threads and kills the direct child at the timeout deadline (note: grandchild processes spawned by the shell are not reaped via process groups).
+- **Filesystem scope**: `allow_shell: false` removes the `bash` tool from the schema only (`write` and `edit` remain active); `read`, `write`, and `edit` run with the user's normal filesystem permissions and are not jailed to `cwd`.
 
+## Architecture
+
+```text
+main.rs (CLI flags) ──▶ Config ──▶ provider::build ─┐
+                                                    ├──▶ Agent::run_turn ──▶ Ui (streaming output)
+ToolRegistry (read/write/edit/ls/grep/find/bash) ───┘          │
+                                                               └──▶ Session (append-only JSONL)
 ```
-main.rs (flags) → Config → provider::build ─┐
-                                            ├→ Agent::run_turn ─→ Ui (streams tokens)
-ToolRegistry (read/write/edit/ls/grep/find/bash) ┘        │
-                                                          └→ Session (JSONL append)
-```
 
-- `src/agent.rs` — the loop: ask the provider, execute requested tools, append
-  results, repeat until the model answers without tool calls (`max_steps` caps
-  runaway loops).
-- `src/provider/` — one file per wire format, plus a shared SSE reader.
-  `openai.rs` also accepts non-streaming JSON responses; `anthropic.rs` folds
-  tool results into user turns and never replays thinking blocks.
-- `src/tools/` — the `Tool` trait, registry with panic containment, and the
-  built-in file/shell/search tools.
-- `src/session.rs` — append-only JSONL under
-  `~/.rpi/sessions/<cwd-slug>/<millis>.jsonl`, one line per message; malformed
-  lines are skipped rather than failing the load.
-- `src/ui.rs` — `StreamUi` for humans, `PlainUi` for pipes, both driven by the
-  `Ui` trait.
-- `src/interactive.rs` — the REPL on top of `rustyline`.
+- [`src/agent.rs`](src/agent.rs) — synchronous tool-calling loop (`max_steps` cap, token accumulation, rollback helper).
+- [`src/provider/`](src/provider/mod.rs) — wire adapters for OpenAI (`openai.rs`) and Anthropic (`anthropic.rs`), plus a shared WHATWG-compliant SSE parser (`sse.rs`).
+- [`src/tools/`](src/tools/mod.rs) — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem, search, and shell tools.
+- [`src/session.rs`](src/session.rs) — append-only JSONL storage under `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` (malformed lines are skipped on load).
+- [`src/ui.rs`](src/ui.rs) & [`src/interactive.rs`](src/interactive.rs) — `Ui` trait (`StreamUi` / `PlainUi`) and `rustyline`-backed REPL.
 
-Deliberately not included (yet): context compaction, image input, MCP,
-subagents, multi-provider failover, tool-call cancellation mid-flight.
+Deliberately out of scope for now: context compaction, image/multimodal inputs,
+MCP servers, subagents, and multi-provider failover.
+
+Cancellation boundary: `Ctrl+C` aborts an in-flight model request, but a tool
+that is already running (for example a long `bash` command) finishes first —
+the interrupt is observed before the next provider call.
 
 ## Development
 
 ```bash
-cargo test                 # unit + loopback HTTP end-to-end tests
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
-./scripts/smoke.sh         # drive the real binary against scripts/mock_server.py
+cargo test                                # 98 unit + loopback HTTP end-to-end tests
+cargo clippy --all-targets -- -D warnings # lint with warnings denied
+cargo fmt --check                         # formatting check
+cargo build && ./scripts/smoke.sh         # drive the real binary against scripts/mock_server.py
+python3 scripts/ctrlc_probe.py   # pty regression probe for Ctrl+C semantics
 ```
 
-`scripts/smoke.sh` covers both wire formats, session resume, `.env` loading and
-environment precedence using `scripts/mock_server.py`, which speaks both wire
-formats with a scripted tool call. No API key or network is involved:
+You can also run the standalone mock provider manually with no API key or network access:
 
 ```bash
 python3 scripts/mock_server.py --port 8931 &
 RPI_BASE_URL=http://127.0.0.1:8931/v1 RPI_MODEL=mock ./target/debug/rpi -p "hi"
 ```
+
+For contributor guidelines, codebase conventions, and PR checklists, see [CONTRIBUTION.md](CONTRIBUTION.md).
+
+## License
+
+MIT

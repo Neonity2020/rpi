@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use rpi::agent::AgentSettings;
 use rpi::provider;
 use rpi::tools::ToolContext;
-use rpi::{Agent, Config, PlainUi, Style, ToolRegistry};
+use rpi::{Agent, Config, PlainUi, Provider, Style, ToolRegistry};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 struct Server {
     base_url: String,
@@ -231,6 +232,7 @@ fn run_turn(flavor: Flavor, provider_id: &str) -> (Vec<Recorded>, String, usize)
         max_steps: config.max_steps,
     };
     let ctx = ToolContext::new(&workspace.root, false);
+    let agent_provider: Arc<dyn Provider> = agent_provider.into();
     let mut agent = Agent::new(agent_provider, ToolRegistry::builtin(false), settings, ctx);
 
     let started = Instant::now();
@@ -367,7 +369,7 @@ fn http_error_bodies_surface_to_the_user() {
     });
 
     let config = config(format!("http://127.0.0.1:{port}/v1"), "openai");
-    let provider = provider::build(&config).expect("provider");
+    let provider: Arc<dyn Provider> = provider::build(&config).expect("provider").into();
     let mut agent = Agent::new(
         provider,
         ToolRegistry::builtin(false),

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::sse::SseReader;
 use super::{
-    ChatRequest, Provider, StreamEvent, StreamOutcome, content_text, http_agent, http_error,
+    ChatRequest, Provider, StreamEvent, StreamOutcome, content_text, emit, http_agent, http_error,
     parse_tool_input,
 };
 use crate::config::Config;
@@ -73,7 +73,7 @@ impl OpenAiProvider {
     fn consume_stream<R: BufRead>(
         &self,
         reader: R,
-        sink: &mut dyn FnMut(StreamEvent),
+        sink: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<StreamOutcome> {
         let mut sse = SseReader::new(reader);
         let mut text = String::new();
@@ -124,13 +124,13 @@ impl OpenAiProvider {
                 })
             {
                 thinking.push_str(chunk);
-                sink(StreamEvent::Thinking(chunk.to_string()));
+                emit(sink, StreamEvent::Thinking(chunk.to_string()))?;
             }
             if let Some(content) = delta.get("content") {
                 let chunk = content_text(content);
                 if !chunk.is_empty() {
                     text.push_str(&chunk);
-                    sink(StreamEvent::Text(chunk));
+                    emit(sink, StreamEvent::Text(chunk))?;
                 }
             }
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -159,21 +159,25 @@ impl OpenAiProvider {
                                     slot.name.push_str(name);
                                 }
                                 if !was_named {
-                                    sink(StreamEvent::ToolUseStart {
+                                    let event = StreamEvent::ToolUseStart {
                                         index,
                                         id: slot.id.clone(),
                                         name: slot.name.clone(),
-                                    });
+                                    };
+                                    emit(sink, event)?;
                                 }
                             }
                         }
                         if let Some(args) = function.get("arguments").and_then(Value::as_str) {
                             if !args.is_empty() {
                                 slot.args.push_str(args);
-                                sink(StreamEvent::ToolUseArgs {
-                                    index,
-                                    delta: args.to_string(),
-                                });
+                                emit(
+                                    sink,
+                                    StreamEvent::ToolUseArgs {
+                                        index,
+                                        delta: args.to_string(),
+                                    },
+                                )?;
                             }
                         }
                     }
@@ -206,7 +210,11 @@ impl OpenAiProvider {
         finish_outcome(blocks, stop_reason, usage)
     }
 
-    fn consume_full(&self, body: &str, sink: &mut dyn FnMut(StreamEvent)) -> Result<StreamOutcome> {
+    fn consume_full(
+        &self,
+        body: &str,
+        sink: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<StreamOutcome> {
         let value: Value = serde_json::from_str(body)
             .map_err(|e| Error::Provider(format!("unexpected non-stream response: {e}")))?;
         if let Some(error) = value.get("error") {
@@ -232,7 +240,7 @@ impl OpenAiProvider {
             .and_then(Value::as_str)
         {
             if !reasoning.is_empty() {
-                sink(StreamEvent::Thinking(reasoning.to_string()));
+                emit(sink, StreamEvent::Thinking(reasoning.to_string()))?;
                 blocks.push(ContentBlock::Thinking {
                     text: reasoning.to_string(),
                 });
@@ -240,7 +248,7 @@ impl OpenAiProvider {
         }
         let text = content_text(&message["content"]);
         if !text.is_empty() {
-            sink(StreamEvent::Text(text.clone()));
+            emit(sink, StreamEvent::Text(text.clone()))?;
             blocks.push(ContentBlock::Text { text });
         }
         for (index, call) in message
@@ -290,7 +298,7 @@ impl Provider for OpenAiProvider {
     fn stream(
         &self,
         request: &ChatRequest<'_>,
-        sink: &mut dyn FnMut(StreamEvent),
+        sink: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<StreamOutcome> {
         let body = self.request_body(request);
         let mut builder = self
@@ -511,6 +519,7 @@ mod tests {
                 if let StreamEvent::Text(text) = event {
                     echoed.push_str(&text);
                 }
+                true
             })
             .unwrap();
         assert_eq!(echoed, "checking");
@@ -520,10 +529,40 @@ mod tests {
     }
 
     #[test]
+    fn consumer_can_abort_the_stream() {
+        let provider = OpenAiProvider {
+            provider_name: "openai".into(),
+            url: String::new(),
+            api_key: None,
+            agent: crate::provider::offline_agent(),
+            include_stream_usage: false,
+        };
+        let chunks = [
+            json!({"choices": [{"delta": {"content": "one"}}]}),
+            json!({"choices": [{"delta": {"content": "two"}}]}),
+        ];
+        let mut stream = String::new();
+        for chunk in &chunks {
+            stream.push_str(&format!("data: {chunk}\n\n"));
+        }
+        stream.push_str("data: [DONE]\n\n");
+
+        let mut seen = 0;
+        let error = provider
+            .consume_stream(std::io::Cursor::new(stream.into_bytes()), &mut |_| {
+                seen += 1;
+                false // stop after the first event
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::Cancelled), "{error}");
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
     fn empty_message_is_an_error() {
         let body = json!({"choices": [{"message": {"content": ""}}]}).to_string();
         let provider = test_provider();
-        let err = provider.consume_full(&body, &mut |_| {}).unwrap_err();
+        let err = provider.consume_full(&body, &mut |_| true).unwrap_err();
         assert!(err.to_string().contains("empty message"), "{err}");
     }
 
@@ -553,7 +592,8 @@ mod tests {
         let mut events = Vec::new();
         let outcome = provider
             .consume_stream(std::io::Cursor::new(stream.into_bytes()), &mut |event| {
-                events.push(event)
+                events.push(event);
+                true
             })
             .unwrap();
         let tool = outcome
@@ -596,6 +636,7 @@ mod tests {
                 if let StreamEvent::Thinking(chunk) = event {
                     thinking_events.push(chunk);
                 }
+                true
             })
             .unwrap();
         assert_eq!(thinking_events, vec!["plan"]);
@@ -620,7 +661,7 @@ mod tests {
             json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
         );
         let outcome = provider
-            .consume_stream(std::io::Cursor::new(stream.into_bytes()), &mut |_| {})
+            .consume_stream(std::io::Cursor::new(stream.into_bytes()), &mut |_| true)
             .unwrap();
         assert_eq!(
             outcome.blocks,
@@ -648,6 +689,7 @@ mod tests {
                 if let StreamEvent::Thinking(t) = event {
                     thoughts.push(t);
                 }
+                true
             })
             .unwrap();
         assert_eq!(thoughts, vec!["hmm"]);

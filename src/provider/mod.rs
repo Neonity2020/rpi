@@ -61,14 +61,30 @@ pub struct StreamOutcome {
 }
 
 /// Anything that can produce assistant messages from a conversation.
-pub trait Provider {
+///
+/// Providers are `Send + Sync` because each call runs on a worker thread while
+/// the interactive loop keeps watching for Ctrl+C.
+pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Stream one assistant message.
+    ///
+    /// `sink` returns `false` when the caller wants to stop, which must abort
+    /// the request and surface [`Error::Cancelled`].
     fn stream(
         &self,
         request: &ChatRequest<'_>,
-        sink: &mut dyn FnMut(StreamEvent),
+        sink: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<StreamOutcome>;
+}
+
+/// Deliver one event to the consumer, aborting if it asked us to stop.
+pub(crate) fn emit(sink: &mut dyn FnMut(StreamEvent) -> bool, event: StreamEvent) -> Result<()> {
+    if sink(event) {
+        Ok(())
+    } else {
+        Err(Error::Cancelled)
+    }
 }
 
 /// Construct the configured provider.
@@ -154,5 +170,25 @@ pub(crate) fn parse_tool_input(raw: &str) -> Value {
         Ok(Value::Object(map)) => Value::Object(map),
         Ok(other) => serde_json::json!({ "value": other }),
         Err(_) => serde_json::json!({ "_raw": trimmed }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_agent_accepts_socks_http_and_disabled_proxies() {
+        for proxy in [
+            Some("socks5h://127.0.0.1:10808".to_string()),
+            Some("http://127.0.0.1:10808".to_string()),
+            Some(String::new()),
+        ] {
+            let config = Config {
+                proxy,
+                ..Config::default()
+            };
+            assert!(http_agent(&config).is_ok());
+        }
     }
 }

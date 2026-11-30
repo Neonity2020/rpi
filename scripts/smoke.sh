@@ -138,4 +138,9 @@ grep -q "loaded env from" "$tmp/stderr5.txt" || { echo "FAIL: --env-file notice 
 check_last_request 'payload["model"] == "alt-env-model" and headers["authorization"] == "Bearer alt-env-key"'
 echo "ok"
 
+if [[ "${SKIP_CTRLC_PROBE:-0}" != "1" ]]; then
+  echo "== Ctrl+C semantics (pty) =="
+  python3 scripts/ctrlc_probe.py --bin "$bin" --delay 3
+fi
+
 echo "smoke test passed"

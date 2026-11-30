@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::sse::SseReader;
 use super::{
-    ChatRequest, Provider, StreamEvent, StreamOutcome, content_text, http_agent, http_error,
+    ChatRequest, Provider, StreamEvent, StreamOutcome, content_text, emit, http_agent, http_error,
     parse_tool_input,
 };
 use crate::config::Config;
@@ -85,7 +85,7 @@ impl AnthropicProvider {
     fn consume_stream<R: BufRead>(
         &self,
         reader: R,
-        sink: &mut dyn FnMut(StreamEvent),
+        sink: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<StreamOutcome> {
         let mut sse = SseReader::new(reader);
         let mut blocks: Vec<BlockAcc> = Vec::new();
@@ -144,11 +144,14 @@ impl AnthropicProvider {
                                 .get("input")
                                 .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
                                 .cloned();
-                            sink(StreamEvent::ToolUseStart {
-                                index,
-                                id: id.clone(),
-                                name: name.clone(),
-                            });
+                            emit(
+                                sink,
+                                StreamEvent::ToolUseStart {
+                                    index,
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                },
+                            )?;
                             blocks[index] = BlockAcc::ToolUse {
                                 id,
                                 name,
@@ -162,7 +165,7 @@ impl AnthropicProvider {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
                             if !seed.is_empty() {
-                                sink(StreamEvent::Thinking(seed.to_string()));
+                                emit(sink, StreamEvent::Thinking(seed.to_string()))?;
                             }
                             match &mut blocks[index] {
                                 BlockAcc::Thinking(existing) => existing.push_str(seed),
@@ -175,7 +178,7 @@ impl AnthropicProvider {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
                             if !seed.is_empty() {
-                                sink(StreamEvent::Text(seed.to_string()));
+                                emit(sink, StreamEvent::Text(seed.to_string()))?;
                             }
                             match &mut blocks[index] {
                                 BlockAcc::Text(existing) => existing.push_str(seed),
@@ -195,7 +198,7 @@ impl AnthropicProvider {
                                 .unwrap_or_default();
                             if !chunk.is_empty() {
                                 push_text(&mut blocks, index, chunk);
-                                sink(StreamEvent::Text(chunk.to_string()));
+                                emit(sink, StreamEvent::Text(chunk.to_string()))?;
                             }
                         }
                         "thinking_delta" => {
@@ -205,7 +208,7 @@ impl AnthropicProvider {
                                 .unwrap_or_default();
                             if !chunk.is_empty() {
                                 push_thinking(&mut blocks, index, chunk);
-                                sink(StreamEvent::Thinking(chunk.to_string()));
+                                emit(sink, StreamEvent::Thinking(chunk.to_string()))?;
                             }
                         }
                         "input_json_delta" => {
@@ -218,10 +221,13 @@ impl AnthropicProvider {
                                 {
                                     json.push_str(chunk);
                                 }
-                                sink(StreamEvent::ToolUseArgs {
-                                    index,
-                                    delta: chunk.to_string(),
-                                });
+                                emit(
+                                    sink,
+                                    StreamEvent::ToolUseArgs {
+                                        index,
+                                        delta: chunk.to_string(),
+                                    },
+                                )?;
                             }
                         }
                         _ => {}
@@ -309,7 +315,11 @@ impl AnthropicProvider {
         })
     }
 
-    fn consume_full(&self, body: &str, sink: &mut dyn FnMut(StreamEvent)) -> Result<StreamOutcome> {
+    fn consume_full(
+        &self,
+        body: &str,
+        sink: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<StreamOutcome> {
         let value: Value = serde_json::from_str(body)
             .map_err(|e| Error::Provider(format!("unexpected non-stream response: {e}")))?;
         if let Some(error) = value.get("error") {
@@ -336,14 +346,14 @@ impl AnthropicProvider {
                 "text" => {
                     let text = content_text(block.get("text").unwrap_or(&Value::Null));
                     if !text.is_empty() {
-                        sink(StreamEvent::Text(text.clone()));
+                        emit(sink, StreamEvent::Text(text.clone()))?;
                         blocks.push(ContentBlock::Text { text });
                     }
                 }
                 "thinking" => {
                     if let Some(text) = block.get("thinking").and_then(Value::as_str) {
                         if !text.is_empty() {
-                            sink(StreamEvent::Thinking(text.to_string()));
+                            emit(sink, StreamEvent::Thinking(text.to_string()))?;
                             blocks.push(ContentBlock::Thinking {
                                 text: text.to_string(),
                             });
@@ -398,7 +408,7 @@ impl Provider for AnthropicProvider {
     fn stream(
         &self,
         request: &ChatRequest<'_>,
-        sink: &mut dyn FnMut(StreamEvent),
+        sink: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<StreamOutcome> {
         let body = self.request_body(request);
         let mut builder = self
@@ -592,7 +602,7 @@ mod tests {
         let outcome = provider
             .consume_stream(
                 std::io::Cursor::new(stream.as_bytes().to_vec()),
-                &mut |_| {},
+                &mut |_| true,
             )
             .unwrap();
         assert_eq!(outcome.stop_reason, "tool_use");
@@ -624,7 +634,7 @@ mod tests {
         let err = provider
             .consume_stream(
                 std::io::Cursor::new(stream.as_bytes().to_vec()),
-                &mut |_| {},
+                &mut |_| true,
             )
             .unwrap_err();
         assert!(err.to_string().contains("Overloaded"), "{err}");
@@ -647,7 +657,7 @@ mod tests {
         let outcome = provider
             .consume_stream(
                 std::io::Cursor::new(stream.as_bytes().to_vec()),
-                &mut |_| {},
+                &mut |_| true,
             )
             .unwrap();
         assert_eq!(outcome.blocks, vec![ContentBlock::text("hello world")]);
@@ -667,7 +677,7 @@ mod tests {
         let outcome = provider
             .consume_stream(
                 std::io::Cursor::new(stream.as_bytes().to_vec()),
-                &mut |_| {},
+                &mut |_| true,
             )
             .unwrap();
         assert_eq!(
@@ -699,7 +709,10 @@ mod tests {
         .to_string();
         let mut events = Vec::new();
         let outcome = provider
-            .consume_full(&body, &mut |e| events.push(e))
+            .consume_full(&body, &mut |e| {
+                events.push(e);
+                true
+            })
             .unwrap();
         assert_eq!(outcome.stop_reason, "tool_use");
         assert_eq!(outcome.usage.input_tokens, 10);
