@@ -224,6 +224,8 @@ impl Config {
         }
         if let Some(v) = nonempty("RPI_CONTEXT_WINDOW") {
             self.context_window = Some(parse_env("RPI_CONTEXT_WINDOW", &v)?);
+        } else if let Some(v) = nonempty("RPI_CONTEXT_TOKENS") {
+            self.context_window = Some(parse_env("RPI_CONTEXT_TOKENS", &v)?);
         }
         if let Some(v) = nonempty("RPI_AUTO_COMPACT") {
             self.auto_compact = parse_bool(&v);
@@ -707,5 +709,11 @@ mod tests {
         config.context_window = Some(1024);
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("4096"), "{err}");
+
+        let mut alias = Config::default();
+        alias
+            .apply_env_with(|key| (key == "RPI_CONTEXT_TOKENS").then(|| "32768".to_string()))
+            .unwrap();
+        assert_eq!(alias.context_window, Some(32768));
     }
 }

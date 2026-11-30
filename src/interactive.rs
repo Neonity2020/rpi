@@ -275,10 +275,23 @@ fn command(
             if let Some(reported) = stats.last_reported_input_tokens {
                 ui.on_notice(&format!("last provider input: {reported} tokens"));
             }
-            ui.on_notice(&format!(
-                "conventions: {} file(s) loaded",
-                agent.conventions().len()
-            ));
+            if agent.conventions().is_empty() {
+                ui.on_notice("conventions: none loaded");
+            } else {
+                let items: Vec<String> = agent
+                    .conventions()
+                    .iter()
+                    .map(|file| {
+                        let note = if file.truncated { " [truncated]" } else { "" };
+                        format!("{} ({}){note}", file.label, format_bytes(file.bytes))
+                    })
+                    .collect();
+                ui.on_notice(&format!(
+                    "conventions: {} file(s) — {}",
+                    agent.conventions().len(),
+                    items.join(", ")
+                ));
+            }
         }
         "/compact" => {
             let focus = (!arg.is_empty()).then_some(arg);
@@ -290,8 +303,10 @@ fn command(
                     }
                     let kind = if report.used_llm_summary {
                         "summarized"
-                    } else {
+                    } else if report.pruned_tool_results > 0 {
                         "pruned old tool outputs"
+                    } else {
+                        "deterministic fallback"
                     };
                     ui.on_notice(&format!(
                         "compacted ({kind}): {} -> {} messages (~{} -> ~{} tokens)",

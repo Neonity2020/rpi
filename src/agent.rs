@@ -229,10 +229,20 @@ impl Agent {
         let before_tokens = self.context_stats().effective_tokens();
         let keep_recent_tokens = (self.settings.context_window / 4).clamp(2_000, 24_000);
 
+        let initial_goal = context::extract_initial_goal(&self.messages);
+
         if let Some(split) = context::find_safe_split(&self.messages, keep_recent_tokens) {
             let prefix = self.messages[..split].to_vec();
-            let summary = self.summarize_prefix(&prefix, focus)?;
-            self.messages = context::build_compacted_messages(&summary, &self.messages[split..]);
+            let (summary, used_llm_summary) = match self.summarize_prefix(&prefix, focus) {
+                Ok(summary) => (summary, true),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) => (context::build_fallback_summary(&prefix), false),
+            };
+            self.messages = context::build_compacted_messages(
+                &summary,
+                &self.messages[split..],
+                initial_goal.as_deref(),
+            );
             self.last_input_tokens = None;
             let after_tokens = self.context_stats().effective_tokens();
             return Ok(Some(CompactionReport {
@@ -241,7 +251,7 @@ impl Agent {
                 before_tokens,
                 after_tokens,
                 pruned_tool_results: 0,
-                used_llm_summary: true,
+                used_llm_summary,
             }));
         }
 
@@ -277,6 +287,7 @@ impl Agent {
         let turn_start = self.messages.len();
         let mut pre_turn_backup: Option<Vec<Message>> = None;
         let mut compacted = false;
+        let mut auto_compacted_llm = false;
         self.cancel.store(false, Ordering::SeqCst);
         let started = Instant::now();
         let usage_before = self.usage;
@@ -296,8 +307,13 @@ impl Agent {
                 )));
             }
             if self.settings.auto_compact
-                && let Err(error) =
-                    self.govern_context(ui, &mut pre_turn_backup, &mut compacted, turn_start)
+                && let Err(error) = self.govern_context(
+                    ui,
+                    &mut pre_turn_backup,
+                    &mut compacted,
+                    &mut auto_compacted_llm,
+                    turn_start,
+                )
             {
                 self.rollback_turn(pre_turn_backup, turn_start);
                 return Err(error);
@@ -389,6 +405,7 @@ impl Agent {
         ui: &mut dyn Ui,
         pre_turn_backup: &mut Option<Vec<Message>>,
         compacted: &mut bool,
+        auto_compacted_llm: &mut bool,
         turn_start: usize,
     ) -> Result<()> {
         let threshold =
@@ -416,23 +433,48 @@ impl Agent {
             ));
         }
 
-        if self.context_stats().effective_tokens() >= threshold {
+        if !*auto_compacted_llm && self.context_stats().effective_tokens() >= threshold {
+            *auto_compacted_llm = true;
             let keep_recent_tokens = (self.settings.context_window / 4).clamp(2_000, 24_000);
             if let Some(split) = context::find_safe_split(&self.messages, keep_recent_tokens) {
                 let before_count = self.messages.len();
+                let initial_goal = context::extract_initial_goal(&self.messages);
                 let prefix = self.messages[..split].to_vec();
                 let summary = match self.summarize_prefix(&prefix, None) {
                     Ok(summary) => summary,
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(_) => context::build_fallback_summary(&prefix),
                 };
-                self.messages =
-                    context::build_compacted_messages(&summary, &self.messages[split..]);
+                self.messages = context::build_compacted_messages(
+                    &summary,
+                    &self.messages[split..],
+                    initial_goal.as_deref(),
+                );
                 self.last_input_tokens = None;
                 *compacted = true;
                 ui.on_notice(&format!(
                     "context: compacted {before_count} -> {} messages (~{} tokens now)",
                     self.messages.len(),
+                    self.context_stats().effective_tokens()
+                ));
+            }
+        }
+
+        // Tier-3 safety net: if still near the hard context ceiling, drop oldest
+        // complete turn units deterministically while keeping the current turn.
+        let hard_limit = self.settings.context_window * 95 / 100;
+        let stats_now = self.context_stats();
+        if stats_now.effective_tokens() >= hard_limit {
+            let fixed = stats_now.system_tokens + stats_now.tools_tokens;
+            let target_msgs = hard_limit.saturating_sub(fixed).max(1_024);
+            if let Some((compacted_msgs, dropped)) =
+                context::drop_oldest_turns(&self.messages, target_msgs, 1)
+            {
+                self.messages = compacted_msgs;
+                self.last_input_tokens = None;
+                *compacted = true;
+                ui.on_notice(&format!(
+                    "context: dropped {dropped} oldest turn(s) to fit hard window limit (~{} tokens now)",
                     self.context_stats().effective_tokens()
                 ));
             }
@@ -1025,5 +1067,77 @@ mod tests {
         canceller.join().unwrap();
         assert!(matches!(err, Error::Cancelled), "{err}");
         assert_eq!(agent.messages(), original.as_slice());
+    }
+
+    #[test]
+    fn manual_compact_degrades_to_deterministic_summary_when_provider_fails() {
+        let ws = temp_workspace("agent-compact-fallback");
+        // Empty script causes the summarizer call to return an error.
+        let mut agent = Agent::new(
+            Arc::new(ScriptedProvider::new(vec![])),
+            ToolRegistry::builtin(false),
+            settings(),
+            ToolContext::new(ws.path(), false),
+        );
+        agent.set_messages(vec![
+            Message::user("fix parser bug"),
+            Message::assistant(vec![ContentBlock::text("checked parser.rs")]),
+            Message::user("recent turn"),
+            Message::assistant(vec![ContentBlock::text("recent reply")]),
+        ]);
+
+        let report = agent
+            .compact(None, &mut QuietUi)
+            .unwrap()
+            .expect("fallback compaction");
+        assert!(!report.used_llm_summary);
+        assert_eq!(report.pruned_tool_results, 0);
+        assert!(
+            agent.messages()[0]
+                .text()
+                .contains("Original user goal: fix parser bug")
+        );
+        assert!(agent.messages()[0].text().contains("checked parser.rs"));
+        assert_eq!(agent.messages()[2].text(), "recent turn");
+    }
+
+    #[test]
+    fn auto_compact_runs_at_most_once_per_turn() {
+        let ws = temp_workspace("agent-compact-once");
+        let mut cfg = settings();
+        cfg.context_window = 4096;
+        cfg.max_tokens = 256;
+
+        // If auto-compact triggered twice in one turn, this 3-entry script would
+        // be exhausted or record two summary calls instead of one.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ContentBlock::text("summary 1")],
+            vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "ls".into(),
+                input: json!({}),
+            }],
+            vec![ContentBlock::text("final answer")],
+        ]));
+        let mut agent = Agent::new(
+            provider.clone(),
+            ToolRegistry::builtin(false),
+            cfg,
+            ToolContext::new(ws.path(), false),
+        );
+        agent.set_messages(vec![
+            Message::user("initial goal"),
+            Message::assistant(vec![ContentBlock::text("word ".repeat(3500))]),
+            Message::user("second turn"),
+            Message::assistant(vec![ContentBlock::text("ok")]),
+        ]);
+
+        let report = agent
+            .run_turn("run tool then answer", &mut QuietUi)
+            .unwrap();
+        assert!(report.compacted);
+        assert_eq!(report.text, "final answer");
+        // Exactly 3 provider calls: 1 summary + 1 tool step + 1 final step.
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
     }
 }

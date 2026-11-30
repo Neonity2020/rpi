@@ -16,7 +16,12 @@ pub const MAX_CONVENTION_FILE_BYTES: usize = 32 * 1024;
 /// Maximum total bytes injected across all discovered convention files.
 pub const MAX_CONVENTIONS_TOTAL_BYTES: usize = 64 * 1024;
 
-const REPO_CANDIDATES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".rpi/instructions.md"];
+const REPO_CANDIDATES: &[&str] = &[
+    "AGENTS.md",
+    ".rpi/rules.md",
+    ".rpi/instructions.md",
+    "CLAUDE.md",
+];
 const GLOBAL_CANDIDATES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 const TRUNCATION_NOTE: &str = "\n… (truncated to fit convention budget)";
 
@@ -194,6 +199,7 @@ mod tests {
 
         fs::write(global.join("AGENTS.md"), "global rules").unwrap();
         fs::write(repo.join("AGENTS.md"), "root agents").unwrap();
+        fs::write(repo.join(".rpi/rules.md"), "repo rules").unwrap();
         fs::write(repo.join(".rpi/instructions.md"), "repo rpi rules").unwrap();
         fs::write(sub.join("CLAUDE.md"), "sub claude rules").unwrap();
 
@@ -204,15 +210,22 @@ mod tests {
             vec![
                 "~/.rpi/AGENTS.md",
                 "AGENTS.md",
+                ".rpi/rules.md",
                 ".rpi/instructions.md",
                 "crates/api/CLAUDE.md",
             ]
         );
         let global_pos = loaded.prompt_section.find("global rules").unwrap();
         let root_pos = loaded.prompt_section.find("root agents").unwrap();
+        let rules_pos = loaded.prompt_section.find("repo rules").unwrap();
         let rpi_pos = loaded.prompt_section.find("repo rpi rules").unwrap();
         let sub_pos = loaded.prompt_section.find("sub claude rules").unwrap();
-        assert!(global_pos < root_pos && root_pos < rpi_pos && rpi_pos < sub_pos);
+        assert!(
+            global_pos < root_pos
+                && root_pos < rules_pos
+                && rules_pos < rpi_pos
+                && rpi_pos < sub_pos
+        );
     }
 
     #[test]

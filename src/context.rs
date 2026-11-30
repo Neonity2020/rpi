@@ -16,6 +16,7 @@ pub const PRUNE_MIN_TOOL_RESULT_BYTES: usize = 1024;
 
 const PRUNED_PREFIX: &str = "[pruned old tool output:";
 const COMPACTED_PREFIX: &str = "[Compacted conversation summary";
+const INITIAL_GOAL_PREFIX: &str = "Original user goal: ";
 
 /// Default context window size (in tokens) for a `(provider, model)` pair.
 pub fn default_context_window(provider: &str, model: &str) -> u64 {
@@ -158,6 +159,47 @@ pub fn is_plain_user_message(message: &Message) -> bool {
             .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
 }
 
+/// Start indices of atomic conversation turns (`user + assistant + tool_use/tool_result*`).
+pub fn turn_boundaries(messages: &[Message]) -> Vec<usize> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = vec![0];
+    for (index, message) in messages.iter().enumerate().skip(1) {
+        if is_plain_user_message(message) {
+            starts.push(index);
+        }
+    }
+    starts
+}
+
+/// Extract the original user goal so repeated compactions never lose root intent.
+pub fn extract_initial_goal(messages: &[Message]) -> Option<String> {
+    for message in messages {
+        if !is_plain_user_message(message) {
+            continue;
+        }
+        let text = message.text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with(COMPACTED_PREFIX) {
+            if let Some(goal) = trimmed.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix(INITIAL_GOAL_PREFIX)
+                    .map(str::trim)
+                    .filter(|goal| !goal.is_empty())
+            }) {
+                return Some(goal.to_string());
+            }
+            continue;
+        }
+        return Some(clip_utf8(trimmed, 400));
+    }
+    None
+}
+
 /// Find a safe index `split` (`>= 2`) to split `messages` into `[..split]` (to
 /// summarize) and `[split..]` (to keep verbatim), ensuring we only split at a
 /// plain user message and never separate a `ToolUse` from its `ToolResult`.
@@ -293,18 +335,69 @@ pub fn build_fallback_summary(messages: &[Message]) -> String {
     lines.join("\n")
 }
 
-/// Assemble the compacted transcript while preserving strict role alternation.
-pub fn build_compacted_messages(summary: &str, kept_tail: &[Message]) -> Vec<Message> {
+/// Assemble the compacted transcript while preserving strict role alternation
+/// and anchoring the original user goal across repeated compactions.
+pub fn build_compacted_messages(
+    summary: &str,
+    kept_tail: &[Message],
+    initial_goal: Option<&str>,
+) -> Vec<Message> {
+    let mut body = String::new();
+    if let Some(goal) = initial_goal.map(str::trim).filter(|g| !g.is_empty())
+        && !summary.contains(INITIAL_GOAL_PREFIX)
+    {
+        body.push_str(&format!("{INITIAL_GOAL_PREFIX}{goal}\n\n"));
+    }
+    body.push_str(summary.trim());
+
     let mut out = Vec::with_capacity(2 + kept_tail.len());
     out.push(Message::user(format!(
-        "{COMPACTED_PREFIX} — earlier turns were condensed to save context]\n\n{}",
-        summary.trim()
+        "{COMPACTED_PREFIX} — earlier turns were condensed to save context]\n\n{body}"
     )));
     out.push(Message::assistant(vec![ContentBlock::text(
         "Understood. I have the compacted context and will continue from here.",
     )]));
     out.extend_from_slice(kept_tail);
     out
+}
+
+/// Tier-3 deterministic safety net: drop the fewest oldest complete turn units
+/// until remaining message tokens fit `target_messages_tokens` (while keeping
+/// at least `keep_recent_turns` turns intact), replacing dropped turns with a
+/// compact deterministic summary + anchored initial goal.
+pub fn drop_oldest_turns(
+    messages: &[Message],
+    target_messages_tokens: u64,
+    keep_recent_turns: usize,
+) -> Option<(Vec<Message>, usize)> {
+    let total_tokens: u64 = messages.iter().map(estimate_message_tokens).sum();
+    if total_tokens <= target_messages_tokens {
+        return None;
+    }
+    let boundaries = turn_boundaries(messages);
+    let keep_recent = keep_recent_turns.max(1);
+    if boundaries.len() <= keep_recent {
+        return None;
+    }
+
+    let max_drop_turns = boundaries.len() - keep_recent;
+    let initial_goal = extract_initial_goal(messages);
+
+    for (drop_turns, &split) in boundaries
+        .iter()
+        .enumerate()
+        .take(max_drop_turns + 1)
+        .skip(1)
+    {
+        let kept_slice = &messages[split..];
+        let kept_tokens: u64 = kept_slice.iter().map(estimate_message_tokens).sum();
+        if kept_tokens <= target_messages_tokens || drop_turns == max_drop_turns {
+            let summary = build_fallback_summary(&messages[..split]);
+            let compacted = build_compacted_messages(&summary, kept_slice, initial_goal.as_deref());
+            return Some((compacted, drop_turns));
+        }
+    }
+    None
 }
 
 fn compact_preview(text: &str, max_bytes: usize) -> String {
@@ -441,12 +534,94 @@ mod tests {
             Message::user("next question"),
             Message::assistant(vec![ContentBlock::text("answer")]),
         ];
-        let compacted = build_compacted_messages("Goal: build rpi", &tail);
+        let compacted = build_compacted_messages("Goal: build rpi", &tail, Some("build an agent"));
         assert_eq!(compacted.len(), 4);
         assert_eq!(compacted[0].role, Role::User);
+        assert!(
+            compacted[0]
+                .text()
+                .contains("Original user goal: build an agent")
+        );
         assert_eq!(compacted[1].role, Role::Assistant);
         assert_eq!(compacted[2].role, Role::User);
         assert_eq!(compacted[3].role, Role::Assistant);
+    }
+
+    #[test]
+    fn turn_boundaries_keeps_tool_exchanges_atomic() {
+        let messages = vec![
+            Message::user("turn 1"),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "ls".into(),
+                input: json!({}),
+            }]),
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: "c1".into(),
+                content: "a.txt".into(),
+                is_error: false,
+            }]),
+            Message::assistant(vec![ContentBlock::text("done 1")]),
+            Message::user("turn 2"),
+            Message::assistant(vec![ContentBlock::text("done 2")]),
+        ];
+        assert_eq!(turn_boundaries(&messages), vec![0, 4]);
+    }
+
+    #[test]
+    fn initial_goal_survives_repeated_compactions() {
+        let first_pass = build_compacted_messages(
+            "Step 1 done.",
+            &[
+                Message::user("follow-up"),
+                Message::assistant(vec![ContentBlock::text("ok")]),
+            ],
+            Some("refactor auth module"),
+        );
+        assert_eq!(
+            extract_initial_goal(&first_pass).as_deref(),
+            Some("refactor auth module")
+        );
+
+        let second_pass = build_compacted_messages(
+            "Step 2 done.",
+            &[Message::user("final check")],
+            extract_initial_goal(&first_pass).as_deref(),
+        );
+        assert!(
+            second_pass[0]
+                .text()
+                .contains("Original user goal: refactor auth module")
+        );
+    }
+
+    #[test]
+    fn drop_oldest_turns_drops_fewest_complete_units_without_splitting_tools() {
+        let messages = vec![
+            Message::user("turn 1"),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "read".into(),
+                input: json!({"path": "a.rs"}),
+            }]),
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: "c1".into(),
+                content: "x".repeat(2000),
+                is_error: false,
+            }]),
+            Message::assistant(vec![ContentBlock::text("read a.rs")]),
+            Message::user("turn 2"),
+            Message::assistant(vec![ContentBlock::text("ok 2")]),
+            Message::user("turn 3"),
+            Message::assistant(vec![ContentBlock::text("ok 3")]),
+        ];
+
+        // Target allows turn 2 + turn 3 to stay, so only turn 1 (4 messages) is dropped.
+        let (compacted, dropped) = drop_oldest_turns(&messages, 100, 1).unwrap();
+        assert_eq!(dropped, 1);
+        assert!(compacted[0].text().contains("Original user goal: turn 1"));
+        assert_eq!(compacted[2].text(), "turn 2");
+        assert_eq!(compacted[4].text(), "turn 3");
     }
 
     #[test]

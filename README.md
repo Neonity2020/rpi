@@ -23,7 +23,7 @@ See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals o
 
 - **Minimal & self-contained**: only 7 direct crate dependencies (`ureq` with `rustls` + `socks-proxy`, `serde`, `serde_json`, `regex`, `rustyline`, `dotenvy`, `ctrlc`)—no OpenSSL system dependency.
 - **Multi-provider streaming**: speaks OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo Token Plan over SSE, with automatic non-streaming JSON fallback.
-- **Project conventions loading**: automatically discovers `AGENTS.md`, `CLAUDE.md`, and `.rpi/instructions.md` from `~/.rpi/` and the repository root down to `cwd` (with per-file/total caps and `--no-conventions` opt-out).
+- **Project conventions loading**: automatically discovers `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` from `~/.rpi/` and the repository root down to `cwd` (with per-file/total caps and `--no-conventions` opt-out).
 - **Context governance**: ASCII + CJK-aware token budgeting, automatic Tier-1 pruning of stale tool outputs and Tier-2 conversation compaction before overflowing the model's context window, plus manual `/context` and `/compact`.
 - **Built-in coding tools**: `read`, `write`, `edit`, `ls`, `grep`, `find`, and `bash`, with argument validation and panic containment.
 - **Resumable transcripts**: every message, tool call/result, and compaction checkpoint is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be resumed with `--resume`.
@@ -132,9 +132,9 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 | `RPI_TEMPERATURE` | Sampling temperature in `0.0..=2.0` (default `0.2`) |
 | `RPI_MAX_STEPS` | Max provider round-trips per turn, clamped `1..=512` (default `32`) |
 | `RPI_TIMEOUT_SECS` | HTTP response/read timeout in seconds, clamped `1..=3600` (default `300`) |
-| `RPI_CONTEXT_WINDOW` | Override model context window in tokens (default inferred from provider/model; min `4096`) |
+| `RPI_CONTEXT_WINDOW` | Override model context window in tokens (alias: `RPI_CONTEXT_TOKENS`; min `4096`) |
 | `RPI_AUTO_COMPACT` | `true`/`false` (default `true`); automatically prune/compact old turns near the context limit |
-| `RPI_LOAD_CONVENTIONS` | `true`/`false` (default `true`); load `AGENTS.md`, `CLAUDE.md`, and `.rpi/instructions.md` |
+| `RPI_LOAD_CONVENTIONS` | `true`/`false` (default `true`); load `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` |
 | `RPI_ALLOW_SHELL` | `true`/`false` (default `true`); set `false` to drop the `bash` tool |
 | `RPI_PROXY` | Proxy URL (HTTP/HTTPS/SOCKS); empty (`RPI_PROXY=`), `none`, or `off` disables environment proxies |
 | `RPI_CONFIG` | Alternate JSON config file path (overrides `~/.rpi/config.json`) |
@@ -147,16 +147,17 @@ Fallback key lookup when `RPI_API_KEY` and `config.json` `api_key` are unset: `O
 When `load_conventions` is enabled (the default), `rpi` discovers non-empty text files from outermost to innermost scope so project-local rules override broader ones:
 
 1. `~/.rpi/AGENTS.md`, `~/.rpi/CLAUDE.md`
-2. Repository ancestor directories from the nearest `.git` root down to `cwd` (if not inside a git repo, only `cwd` is scanned): `AGENTS.md`, `CLAUDE.md`, `.rpi/instructions.md`
+2. Repository ancestor directories from the nearest `.git` root down to `cwd` (if not inside a git repo, only `cwd` is scanned): `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`
 
 Each file is capped at `32 KiB` and the combined section at `64 KiB`. Pass `--no-conventions` or set `RPI_LOAD_CONVENTIONS=false` to disable.
 
 ### Context Governance
 
-`rpi` tracks system/conventions, tool schema, and conversation tokens (using both ASCII/CJK estimates and provider-reported `input_tokens`) against the model's context window (`1M` for MiMo / GPT-4.1 / Gemini, `200K` for Claude / o-series / GPT-5, `128K` default, or `RPI_CONTEXT_WINDOW`). Before overflowing:
+`rpi` tracks system/conventions, tool schema, and conversation tokens (using both ASCII/CJK estimates and provider-reported `input_tokens`) against the model's context window (`1M` for MiMo / GPT-4.1 / Gemini, `200K` for Claude / o-series / GPT-5, `128K` default, or `RPI_CONTEXT_WINDOW` / `RPI_CONTEXT_TOKENS`). Before overflowing:
 
 1. **Tier-1 pruning**: oversized historical `ToolResult` payloads outside the most recent 6 messages are replaced with compact previews while keeping `tool_use_id` intact.
-2. **Tier-2 compaction**: if still above threshold, earlier turns are condensed at a safe plain-user boundary via an LLM summary (with a deterministic local fallback if summarization fails) and persisted as a `"compaction"` checkpoint in the session JSONL.
+2. **Tier-2 compaction**: at most once per turn, earlier turns are condensed at a safe plain-user boundary via an LLM summary—anchoring the `Original user goal` across repeated compactions (with a deterministic local fallback if summarization fails) and persisting a `"compaction"` checkpoint in the session JSONL.
+3. **Tier-3 hard guard**: if the transcript still approaches 95% of the context window, the fewest oldest complete turn units (`user + assistant + tool_use/tool_result`) are dropped deterministically while preserving the recent turn.
 
 ## Usage
 
@@ -236,8 +237,8 @@ ToolRegistry (read/write/edit/ls/grep/find/bash) ───┘          │
 ```
 
 - [`src/agent.rs`](src/agent.rs) — synchronous tool-calling loop (`max_steps` cap, token accounting, auto-governance, rollback).
-- [`src/conventions.rs`](src/conventions.rs) — project instruction discovery (`AGENTS.md`, `CLAUDE.md`, `.rpi/instructions.md`).
-- [`src/context.rs`](src/context.rs) — model context windows, ASCII/CJK token estimation, Tier-1 tool-result pruning, Tier-2 safe split & compaction.
+- [`src/conventions.rs`](src/conventions.rs) — project instruction discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`).
+- [`src/context.rs`](src/context.rs) — model context windows, ASCII/CJK token estimation, Tier-1 tool-result pruning, Tier-2 safe split & compaction, and Tier-3 turn dropping.
 - [`src/provider/`](src/provider/mod.rs) — wire adapters for OpenAI (`openai.rs`) and Anthropic (`anthropic.rs`), plus a shared WHATWG-compliant SSE parser (`sse.rs`).
 - [`src/tools/`](src/tools/mod.rs) — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem, search, and shell tools.
 - [`src/session.rs`](src/session.rs) — append-only JSONL storage under `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` with compaction checkpoints (malformed lines are skipped on load).
