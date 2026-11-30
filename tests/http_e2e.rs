@@ -322,14 +322,23 @@ fn http_error_bodies_surface_to_the_user() {
             }
         };
         stream.set_nonblocking(false).expect("blocking");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
         let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut content_length = 0;
         let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        while reader.read_line(&mut line).expect("request line or header") > 0 {
             if line == "\r\n" || line == "\n" {
                 break;
             }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().expect("content length");
+            }
             line.clear();
         }
+        let mut request_body = vec![0; content_length];
+        reader.read_exact(&mut request_body).expect("request body");
         let body = r#"{"error":{"message":"invalid model name"}}"#;
         write!(
             stream,
