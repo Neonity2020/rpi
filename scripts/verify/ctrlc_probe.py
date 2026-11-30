@@ -12,7 +12,7 @@ The mock provider is started automatically with a delay so there is a reliable
 window between "request sent" and "first token".
 
 Usage:
-    python3 scripts/ctrlc_probe.py [--bin target/debug/rpi] [--delay 3]
+    python3 scripts/verify/ctrlc_probe.py [--bin target/debug/rpi] [--delay 3]
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import tempfile
 import termios
 import time
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _become_session_leader() -> None:
@@ -122,7 +122,7 @@ class Checker:
 def start_mock(delay: float) -> tuple[subprocess.Popen, str]:
     log = tempfile.NamedTemporaryFile(prefix="rpi-mock-", suffix=".log", delete=False)
     proc = subprocess.Popen(
-        [sys.executable, os.path.join(REPO, "scripts", "mock_server.py"), "--port", "0", "--delay", str(delay)],
+        [sys.executable, os.path.join(REPO, "scripts", "verify", "mock_server.py"), "--port", "0", "--delay", str(delay)],
         stdout=log,
         stderr=subprocess.STDOUT,
     )

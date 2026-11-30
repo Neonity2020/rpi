@@ -14,7 +14,7 @@ Thanks for your interest in contributing to `rpi`! This guide covers the project
 ## Prerequisites & Local Setup
 
 - **Rust**: Stable toolchain ≥ `1.85` (Edition 2024).
-- **Python 3 & Bash**: Required to run the mock provider (`scripts/mock_server.py`) and end-to-end smoke script (`scripts/smoke.sh`).
+- **Python 3 & Bash**: Required to run the mock provider (`scripts/verify/mock_server.py`) and end-to-end smoke script (`scripts/verify/smoke.sh`).
 
 ```bash
 git clone https://github.com/Neonity2020/rpi.git
@@ -22,7 +22,7 @@ cd rpi
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-cargo build && ./scripts/smoke.sh
+cargo build && ./scripts/verify/smoke.sh
 ```
 
 ## Codebase Map
@@ -30,39 +30,36 @@ cargo build && ./scripts/smoke.sh
 | Path | Responsibility |
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | Crate root and public module/type re-exports |
-| [`src/main.rs`](src/main.rs) | Hand-rolled CLI parser, dotenv bootstrap, interactive vs. one-shot dispatch |
-| [`src/config.rs`](src/config.rs) | Partial JSON config merge, `RPI_*` env parsing, provider key fallbacks, validation, key masking |
-| [`src/error.rs`](src/error.rs) | Flat `Error` enum, `Result<T>` alias, UTF-8-safe `clip` helper |
-| [`src/model.rs`](src/model.rs) | Provider-neutral `Role`, `ContentBlock`, `Message`, and `Usage` types |
-| [`src/conventions.rs`](src/conventions.rs) | Project convention discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`) with canonical dedup & size caps |
-| [`src/context.rs`](src/context.rs) | Model context windows, ASCII/CJK token estimation, Tier-1 pruning, Tier-2 safe split & compaction, Tier-3 turn dropping |
-| [`src/approval.rs`](src/approval.rs) | `ApprovalMode` (`read-only`/`ask`/`auto`), high-risk path/command assessment, tool diff previews |
-| [`src/diff.rs`](src/diff.rs) | Bounded LCS unified diff formatter and FNV-1a content hashing for `/undo` conflict checks |
-| [`src/agent.rs`](src/agent.rs) | Core `Agent::run_turn` loop (`Provider` ↔ `ToolRegistry`), approval gating, `/undo` stack, transient retries, auto-governance |
+| [`src/main.rs`](src/main.rs) | Thin binary entrypoint delegating to `rpi::cli::run()` |
+| [`src/core/`](src/core/mod.rs) | Flat `Error` enum (`error.rs`), provider-neutral `Message`/`ContentBlock`/`Usage` (`model.rs`), and LCS diff + FNV-1a hashing (`diff.rs`) |
+| [`src/config/`](src/config/mod.rs) | Partial JSON config merge (`mod.rs`), provider presets (`presets.rs`), `RPI_*` env parsing (`env.rs`), and project conventions (`conventions.rs`) |
 | [`src/provider/mod.rs`](src/provider/mod.rs) | `Provider` trait, `http_agent` builder (timeouts & proxy control), `parse_tool_input`, error formatting |
 | [`src/provider/sse.rs`](src/provider/sse.rs) | Pull-based WHATWG Server-Sent Events parser shared by streaming providers |
 | [`src/provider/openai.rs`](src/provider/openai.rs) | OpenAI Chat Completions wire adapter (used by `openai` and `mimo`, streaming + JSON fallback) |
 | [`src/provider/anthropic.rs`](src/provider/anthropic.rs) | Anthropic Messages wire adapter (`/v1/messages`, tool result folding, thinking suppression) |
 | [`src/tools/mod.rs`](src/tools/mod.rs) | `Tool` trait, panic-containing `ToolRegistry`, argument helpers, `clip_output`, strict UTF-8 / binary checks |
-| [`src/tools/fs.rs`](src/tools/fs.rs) | `read`, `write`, `edit`, and `ls` tools |
+| [`src/tools/fs/`](src/tools/fs/mod.rs) | `read`, `write`, `edit`, and `ls` tools |
 | [`src/tools/search.rs`](src/tools/search.rs) | `grep` and `find` tools with `SKIP_DIRS` and symlink cycle protection |
 | [`src/tools/shell.rs`](src/tools/shell.rs) | `bash` tool with concurrent stdout/stderr draining and deadline kill |
-| [`src/session.rs`](src/session.rs) | Append-only JSONL session persistence (`~/.rpi/sessions/<slug>/<millis>.jsonl`) |
-| [`src/ui.rs`](src/ui.rs) | `Ui` trait, `Style` ANSI helper, `StreamUi` (REPL), and `PlainUi` (one-shot stdout/stderr split) |
-| [`src/interactive.rs`](src/interactive.rs) | `rustyline`-based REPL, slash commands, rollback on failed turns |
-| [`tests/http_e2e.rs`](tests/http_e2e.rs) | Loopback TCP HTTP end-to-end tests for both OpenAI and Anthropic wire formats |
-| [`scripts/mock_server.py`](scripts/mock_server.py) | Local mock HTTP server speaking OpenAI and Anthropic SSE |
-| [`scripts/smoke.sh`](scripts/smoke.sh) | Binary-level smoke suite (wire formats, resume, `.env`, `--env-file`, precedence) |
+| [`src/runtime/agent/`](src/runtime/agent/mod.rs) | Core `Agent::run_turn` loop (`loop_runner.rs`), retry backoff (`retry.rs`), and `/undo` stack (`undo.rs`) |
+| [`src/runtime/approval.rs`](src/runtime/approval.rs) | `ApprovalMode` (`read-only`/`ask`/`auto`), high-risk path/command assessment, tool diff previews |
+| [`src/runtime/context/`](src/runtime/context/mod.rs) | Token budget estimation (`budget.rs`) and Tier-1/2/3 pruning & compaction (`compact.rs`) |
+| [`src/runtime/session.rs`](src/runtime/session.rs) | Append-only JSONL session persistence (`~/.rpi/sessions/<slug>/<millis>.jsonl`) |
+| [`src/cli/args.rs`](src/cli/args.rs) | Hand-rolled CLI parser, conflict checks, and `--help` text |
+| [`src/cli/ui.rs`](src/cli/ui.rs) | `Ui` trait, `Style` ANSI helper, `StreamUi` (REPL), and `PlainUi` (one-shot stdout/stderr split) |
+| [`src/cli/repl/`](src/cli/repl/mod.rs) | `rustyline`-based REPL (`mod.rs`) and slash commands (`commands.rs`) |
+| [`tests/`](tests/) | Shared `common/` harness plus `http_e2e.rs`, `agent_flow.rs`, and `repl_commands.rs` integration suites |
+| [`scripts/verify/`](scripts/verify/) | Local mock HTTP server (`mock_server.py`), smoke suite (`smoke.sh`), and PTY Ctrl+C probe (`ctrlc_probe.py`) |
 
 ## Testing & Quality Gates
 
-All pull requests should pass these checks with zero warnings and zero skipped assertions:
+All pull requests should pass these checks with zero warnings and zero skipped assertions (or run `just check`):
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo build && ./scripts/smoke.sh
+cargo build && ./scripts/verify/smoke.sh
 ```
 
 ### Testing Conventions
@@ -114,7 +111,7 @@ cargo build && ./scripts/smoke.sh
   - [ ] `cargo fmt --check` passes
   - [ ] `cargo clippy --all-targets -- -D warnings` passes
   - [ ] `cargo test` passes
-  - [ ] `cargo build && ./scripts/smoke.sh` passes
+  - [ ] `cargo build && ./scripts/verify/smoke.sh` passes
   - [ ] Updated `README.md` / CLI `--help` if user-facing flags, env vars, or commands changed
 
 By contributing to `rpi`, you agree that your contributions will be licensed under the [MIT License](Cargo.toml).

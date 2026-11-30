@@ -1,30 +1,28 @@
 //! `rpi` — a small, readable AI coding agent.
 //!
 //! Layers, bottom to top:
-//! - [`model`]: provider-neutral messages and content blocks;
+//! - [`core`]: provider-neutral messages, flat errors, and diff/hash primitives;
+//! - [`config`]: multi-source configuration loading and project convention discovery;
 //! - [`provider`]: one streaming HTTP call per provider turn;
-//! - [`tools`]: filesystem/shell capabilities the model can invoke;
-//! - [`conventions`]: project instruction discovery (`AGENTS.md`, `CLAUDE.md`, etc.);
-//! - [`context`]: token accounting, tool-result pruning, and compaction;
-//! - [`agent`]: the provider ↔ tool loop;
-//! - [`session`]: append-only JSONL transcripts;
-//! - [`ui`] / [`interactive`]: presentation and the REPL.
+//! - [`tools`]: filesystem, search, and shell capabilities the model can invoke;
+//! - [`runtime`]: the provider ↔ tool loop, approval gating, context governance, and sessions;
+//! - [`cli`]: CLI argument parsing, presentation, and the interactive REPL.
 //!
 //! The binary is intentionally thin; everything testable lives here.
 
-pub mod agent;
-pub mod approval;
+pub mod cli;
 pub mod config;
-pub mod context;
-pub mod conventions;
-pub mod diff;
-pub mod error;
-pub mod interactive;
-pub mod model;
+pub mod core;
 pub mod provider;
-pub mod session;
+pub mod runtime;
 pub mod tools;
-pub mod ui;
+
+// Backward-compatible module re-exports so internal and external callers
+// keep working across the layered reorganization.
+pub use cli::{repl as interactive, ui};
+pub use config::conventions;
+pub use core::{diff, error, model};
+pub use runtime::{agent, approval, context, session};
 
 pub use agent::{Agent, AgentSettings, CompactionReport, TurnReport};
 pub use approval::{ApprovalDecision, ApprovalMode, ApprovalRequest};

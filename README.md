@@ -114,7 +114,6 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
   "api_key": "sk-...",
   "max_tokens": 8192,
   "temperature": 0.2,
-  "max_steps": 32,
   "timeout_secs": 300,
   "max_retries": 2,
   "approval": "auto",
@@ -133,7 +132,6 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 | `RPI_SYSTEM_PROMPT` | Override the built-in system prompt |
 | `RPI_MAX_TOKENS` | Max output tokens per request (default `8192`) |
 | `RPI_TEMPERATURE` | Sampling temperature in `0.0..=2.0` (default `0.2`) |
-| `RPI_MAX_STEPS` | Max provider round-trips per turn, clamped `1..=512` (default `32`) |
 | `RPI_TIMEOUT_SECS` | HTTP response/read timeout in seconds, clamped `1..=3600` (default `300`) |
 | `RPI_MAX_RETRIES` | Transient HTTP/network retry attempts, clamped `0..=5` (default `2`) |
 | `RPI_CONTEXT_WINDOW` | Override model context window in tokens (alias: `RPI_CONTEXT_TOKENS`; min `4096`) |
@@ -188,7 +186,9 @@ All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--se
 | Command | Action |
 |---|---|
 | `/help` (`/?`) | Show REPL commands and keybindings |
-| `/model [name]` | Show or switch the active model for this session |
+| `/model` | Show the active provider, model, and switch syntax |
+| `/model <model>` | Switch models on the active provider |
+| `/model <provider> <model>` | Switch provider and model. Supported providers are `openai`, `anthropic`, and `mimo`. |
 | `/approval [mode]` (`/mode`) | Show or switch approval mode (`read-only`, `ask`, `auto`) |
 | `/undo [n] [--force] \| drop` | Roll back the last `n` (default `1`) file `write`/`edit` changes or drop the top entry |
 | `/tools` | List active tools under the current approval mode |
@@ -203,6 +203,8 @@ All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--se
 | `/config` | Show effective configuration (with API key masked) and config path |
 | `/clear` | Reset conversation state, undo history, and start a new session file |
 | `/exit` (`/quit`, `/q`) | Exit `rpi` |
+
+For example, `/model anthropic claude-sonnet-4-5` switches to Anthropic in the current conversation. The new provider receives the conversation history on the next prompt. The startup provider keeps its configured endpoint and API key. Other providers use their default endpoints and provider-specific environment keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `XIAOMI_TOKEN_PLAN_CN_API_KEY` / `MIMO_API_KEY`).
 
 `Ctrl+C` has two distinct jobs:
 
@@ -253,15 +255,14 @@ ToolRegistry (read/write/edit/ls/grep/find/bash) ───┘          │
                                                                └──▶ Session (append-only JSONL)
 ```
 
-- [`src/agent.rs`](src/agent.rs) — synchronous tool-calling loop (`max_steps` cap, approval gating, `/undo` stack, transient retries, token accounting, auto-governance, rollback).
-- [`src/approval.rs`](src/approval.rs) — `ApprovalMode` (`read-only`, `ask`, `auto`), high-risk path/command assessment, and tool diff previews.
-- [`src/diff.rs`](src/diff.rs) — bounded LCS unified diff rendering and FNV-1a content hashing for `/undo` conflict checks.
-- [`src/conventions.rs`](src/conventions.rs) — project instruction discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`).
-- [`src/context.rs`](src/context.rs) — model context windows, ASCII/CJK token estimation, Tier-1 tool-result pruning, Tier-2 safe split & compaction, and Tier-3 turn dropping.
+- [`src/core/`](src/core/mod.rs) — provider-neutral messages/content blocks (`model.rs`), flat `Error`/`Result` (`error.rs`), and bounded LCS unified diff + FNV-1a hashing (`diff.rs`).
+- [`src/config/`](src/config/mod.rs) — multi-source config loading (`mod.rs`, `env.rs`, `presets.rs`) and project instruction discovery (`conventions.rs`).
 - [`src/provider/`](src/provider/mod.rs) — wire adapters for OpenAI (`openai.rs`) and Anthropic (`anthropic.rs`), retryable HTTP/transport classification, and a shared WHATWG-compliant SSE parser (`sse.rs`).
-- [`src/tools/`](src/tools/mod.rs) — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem, search, and shell tools.
-- [`src/session.rs`](src/session.rs) — append-only JSONL storage under `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` with compaction checkpoints and ID/prefix lookup.
-- [`src/ui.rs`](src/ui.rs) & [`src/interactive.rs`](src/interactive.rs) — `Ui` trait (`StreamUi` / `PlainUi`) and `rustyline`-backed REPL.
+- [`src/tools/`](src/tools/mod.rs) — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem (`fs/`), search (`search.rs`), and shell (`shell.rs`) tools.
+- [`src/runtime/`](src/runtime/mod.rs) — synchronous `Agent` loop (`agent/`), approval modes (`approval.rs`), 3-tier context governance (`context/`), and append-only JSONL sessions (`session.rs`).
+- [`src/cli/`](src/cli/mod.rs) — CLI argument parsing (`args.rs`), `Ui` trait (`ui.rs`: `StreamUi` / `PlainUi`), and `rustyline`-backed REPL + slash commands (`repl/`).
+
+See [`docs/architecture.md`](docs/architecture.md) for the full layered dependency diagram.
 
 Deliberately out of scope for now: image/multimodal inputs, MCP servers,
 subagents, and multi-provider failover.
@@ -273,17 +274,17 @@ in-process filesystem/search tools complete before the next cancel check.
 ## Development
 
 ```bash
-cargo test                                # unit + loopback HTTP end-to-end tests
-cargo clippy --all-targets -- -D warnings # lint with warnings denied
-cargo fmt --check                         # formatting check
-cargo build && ./scripts/smoke.sh         # drive the real binary against scripts/mock_server.py
-python3 scripts/ctrlc_probe.py   # pty regression probe for Ctrl+C semantics
+cargo test                                       # unit + integration tests
+cargo clippy --all-targets -- -D warnings        # lint with warnings denied
+cargo fmt --check                                # formatting check
+cargo build && ./scripts/verify/smoke.sh         # drive the real binary against scripts/verify/mock_server.py
+python3 scripts/verify/ctrlc_probe.py            # pty regression probe for Ctrl+C semantics
 ```
 
 You can also run the standalone mock provider manually with no API key or network access:
 
 ```bash
-python3 scripts/mock_server.py --port 8931 &
+python3 scripts/verify/mock_server.py --port 8931 &
 RPI_BASE_URL=http://127.0.0.1:8931/v1 RPI_MODEL=mock ./target/debug/rpi -p "hi"
 ```
 

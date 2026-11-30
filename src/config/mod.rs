@@ -1,4 +1,4 @@
-//! Configuration loading.
+//! Configuration loading and project convention discovery.
 //!
 //! Precedence: built-in defaults < `~/.rpi/config.json` < `RPI_*` environment
 //! variables < CLI flags. The CLI applies its own overrides after
@@ -8,20 +8,22 @@
 //! `https://api.openai.com/v1` or `http://localhost:11434/v1`. The provider
 //! appends its endpoint path (`/chat/completions`, `/messages`).
 
+pub mod conventions;
+mod env;
+mod presets;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::approval::ApprovalMode;
 use crate::error::{Error, Result};
 
-/// Provider identifiers understood by [`crate::provider::build`].
-pub const PROVIDER_OPENAI: &str = "openai";
-/// Anthropic Messages API.
-pub const PROVIDER_ANTHROPIC: &str = "anthropic";
-/// Xiaomi MiMo Token Plan (China cluster), speaking the OpenAI protocol.
-pub const PROVIDER_MIMO: &str = "mimo";
+pub use env::{config_file_path, home_dir, load_dotenv};
+pub use presets::{
+    PROVIDER_ANTHROPIC, PROVIDER_MIMO, PROVIDER_OPENAI, default_base_url, default_model,
+};
 
 /// Runtime configuration for one `rpi` process.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,8 +41,6 @@ pub struct Config {
     pub system_prompt: Option<String>,
     pub max_tokens: u32,
     pub temperature: f64,
-    /// Hard cap on provider round-trips per user turn.
-    pub max_steps: usize,
     /// Idle/read timeout for one HTTP exchange, in seconds.
     pub timeout_secs: u64,
     /// Enable the `bash` tool. Disabling this only drops `bash`; file tools (`write`/`edit`) remain available.
@@ -71,7 +71,6 @@ impl Default for Config {
             system_prompt: None,
             max_tokens: 8192,
             temperature: 0.2,
-            max_steps: 32,
             timeout_secs: 300,
             allow_shell: true,
             proxy: None,
@@ -93,7 +92,6 @@ struct PartialConfig {
     system_prompt: Option<String>,
     max_tokens: Option<u32>,
     temperature: Option<f64>,
-    max_steps: Option<usize>,
     timeout_secs: Option<u64>,
     allow_shell: Option<bool>,
     proxy: Option<String>,
@@ -162,9 +160,6 @@ impl Config {
         if let Some(v) = parsed.temperature {
             self.temperature = v;
         }
-        if let Some(v) = parsed.max_steps {
-            self.max_steps = v;
-        }
         if let Some(v) = parsed.timeout_secs {
             self.timeout_secs = v;
         }
@@ -190,93 +185,6 @@ impl Config {
             self.max_retries = v;
         }
         Ok(())
-    }
-
-    /// Apply `RPI_*` environment overrides and provider key fallbacks.
-    pub fn apply_env(&mut self) -> Result<()> {
-        self.apply_env_with(|k| std::env::var(k).ok())?;
-        self.apply_provider_key_fallback_with(|k| std::env::var(k).ok());
-        Ok(())
-    }
-
-    /// Apply `RPI_*` overrides using a custom lookup function (without key fallbacks).
-    pub(crate) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
-        let nonempty = |key: &str| get(key).filter(|v| !v.trim().is_empty());
-
-        if let Some(v) = nonempty("RPI_PROVIDER") {
-            self.provider = v.to_ascii_lowercase();
-        }
-        if let Some(v) = nonempty("RPI_MODEL") {
-            self.model = v;
-        }
-        if let Some(v) = nonempty("RPI_BASE_URL") {
-            self.base_url = Some(v);
-        }
-        if let Some(v) = nonempty("RPI_API_KEY") {
-            self.api_key = Some(v);
-        }
-        if let Some(v) = nonempty("RPI_SYSTEM_PROMPT") {
-            self.system_prompt = Some(v);
-        }
-        if let Some(v) = nonempty("RPI_MAX_TOKENS") {
-            self.max_tokens = parse_env("RPI_MAX_TOKENS", &v)?;
-        }
-        if let Some(v) = nonempty("RPI_TEMPERATURE") {
-            self.temperature = parse_env("RPI_TEMPERATURE", &v)?;
-        }
-        if let Some(v) = nonempty("RPI_MAX_STEPS") {
-            self.max_steps = parse_env("RPI_MAX_STEPS", &v)?;
-        }
-        if let Some(v) = nonempty("RPI_TIMEOUT_SECS") {
-            self.timeout_secs = parse_env("RPI_TIMEOUT_SECS", &v)?;
-        }
-        // Preserve an explicit empty string (`RPI_PROXY=`) so it disables environment proxies.
-        if let Some(v) = get("RPI_PROXY") {
-            self.proxy = Some(v.trim().to_string());
-        }
-        if let Some(v) = nonempty("RPI_ALLOW_SHELL") {
-            self.allow_shell = parse_bool(&v);
-        }
-        if let Some(v) = nonempty("RPI_CONTEXT_WINDOW") {
-            self.context_window = Some(parse_env("RPI_CONTEXT_WINDOW", &v)?);
-        } else if let Some(v) = nonempty("RPI_CONTEXT_TOKENS") {
-            self.context_window = Some(parse_env("RPI_CONTEXT_TOKENS", &v)?);
-        }
-        if let Some(v) = nonempty("RPI_AUTO_COMPACT") {
-            self.auto_compact = parse_bool(&v);
-        }
-        if let Some(v) = nonempty("RPI_LOAD_CONVENTIONS") {
-            self.load_conventions = parse_bool(&v);
-        }
-        if let Some(v) = nonempty("RPI_APPROVAL") {
-            self.approval = ApprovalMode::parse(&v)?;
-        }
-        if let Some(v) = nonempty("RPI_MAX_RETRIES") {
-            self.max_retries = parse_env("RPI_MAX_RETRIES", &v)?;
-        }
-        Ok(())
-    }
-
-    /// If no key was configured, borrow the conventional provider variable.
-    pub(crate) fn apply_provider_key_fallback_with(
-        &mut self,
-        get: impl Fn(&str) -> Option<String>,
-    ) {
-        if self.api_key.is_some() {
-            return;
-        }
-        let provider = self.provider.trim().to_ascii_lowercase();
-        let candidates: &[&str] = match provider.as_str() {
-            PROVIDER_ANTHROPIC => &["ANTHROPIC_API_KEY"],
-            PROVIDER_MIMO => &["XIAOMI_TOKEN_PLAN_CN_API_KEY", "MIMO_API_KEY"],
-            _ => &["OPENAI_API_KEY"],
-        };
-        for variable in candidates {
-            if let Some(value) = get(variable).filter(|v| !v.trim().is_empty()) {
-                self.api_key = Some(value);
-                return;
-            }
-        }
     }
 
     /// Provider default API root (includes the version segment).
@@ -319,7 +227,6 @@ impl Config {
                 "temperature must be between 0.0 and 2.0".into(),
             ));
         }
-        self.max_steps = self.max_steps.clamp(1, 512);
         self.timeout_secs = self.timeout_secs.clamp(1, 3600);
         self.max_retries = self.max_retries.min(5);
         if let Some(window) = self.context_window
@@ -349,12 +256,12 @@ impl Config {
     pub fn effective_system_prompt_with_conventions(
         &self,
         cwd: &Path,
-    ) -> (String, Vec<crate::conventions::ConventionFile>) {
+    ) -> (String, Vec<conventions::ConventionFile>) {
         let base = self.effective_system_prompt(cwd);
         if !self.load_conventions {
             return (base, Vec::new());
         }
-        let loaded = crate::conventions::load(cwd);
+        let loaded = conventions::load(cwd);
         if loaded.prompt_section.is_empty() {
             (base, Vec::new())
         } else {
@@ -399,63 +306,6 @@ impl Config {
     }
 }
 
-/// Default API root for a provider.
-pub fn default_base_url(provider: &str) -> &'static str {
-    match provider {
-        PROVIDER_ANTHROPIC => "https://api.anthropic.com/v1",
-        PROVIDER_MIMO => "https://token-plan-cn.xiaomimimo.com/v1",
-        _ => "https://api.openai.com/v1",
-    }
-}
-
-/// Default model id for a provider, if one is safe to assume.
-pub fn default_model(provider: &str) -> Option<&'static str> {
-    match provider {
-        PROVIDER_OPENAI => Some("gpt-4o-mini"),
-        PROVIDER_MIMO => Some("mimo-v2.6-pro"),
-        _ => None,
-    }
-}
-
-/// Load `.env` into the process environment.
-///
-/// With `explicit` set, that exact file is required (a missing file is an
-/// error). Otherwise the nearest `.env` walking up from the working directory
-/// is loaded, and a missing file is not an error. Existing environment
-/// variables always win, so a shell `export` beats the file.
-///
-/// Returns the path that was loaded, if any.
-pub fn load_dotenv(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
-    if let Some(path) = explicit {
-        dotenvy::from_path(path)
-            .map_err(|e| Error::Config(format!("cannot load env file {}: {e}", path.display())))?;
-        return Ok(Some(path.to_path_buf()));
-    }
-    match dotenvy::dotenv() {
-        Ok(path) => Ok(Some(path)),
-        Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::Config(format!("cannot load .env: {error}"))),
-    }
-}
-
-/// Path of the user config file.
-pub fn config_file_path() -> Option<PathBuf> {
-    if let Some(path) = env_nonempty("RPI_CONFIG") {
-        return Some(PathBuf::from(path));
-    }
-    home_dir().map(|home| home.join(".rpi").join("config.json"))
-}
-
-/// Best-effort home directory lookup (`HOME`, then `USERPROFILE`).
-pub fn home_dir() -> Option<PathBuf> {
-    for var in ["HOME", "USERPROFILE"] {
-        if let Some(value) = env_nonempty(var) {
-            return Some(PathBuf::from(value));
-        }
-    }
-    None
-}
-
 fn default_system_prompt(cwd: &Path) -> String {
     format!(
         "You are rpi, a terminal coding agent working directly in the user's repository.\n\
@@ -476,26 +326,6 @@ fn default_system_prompt(cwd: &Path) -> String {
         cwd = cwd.display(),
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
-    )
-}
-
-fn env_nonempty(key: &str) -> Option<String> {
-    match std::env::var(key) {
-        Ok(v) if !v.trim().is_empty() => Some(v),
-        _ => None,
-    }
-}
-
-fn parse_env<T: std::str::FromStr>(key: &str, value: &str) -> Result<T> {
-    value
-        .parse::<T>()
-        .map_err(|_| Error::Config(format!("{key} has invalid value '{value}'")))
-}
-
-fn parse_bool(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
     )
 }
 

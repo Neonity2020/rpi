@@ -4,12 +4,15 @@
 //!
 //! No network access is required and the API key is a dummy value.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::mock_http::{sse_anthropic, sse_openai};
+use common::workspace::TempWorkspace;
 use rpi::agent::AgentSettings;
 use rpi::provider;
 use rpi::tools::ToolContext;
@@ -33,17 +36,6 @@ struct Recorded {
 enum Flavor {
     OpenAi,
     Anthropic,
-}
-
-fn sse_openai(value: &Value) -> String {
-    format!("data: {value}\n\n")
-}
-
-fn sse_anthropic(value: &Value) -> String {
-    format!(
-        "event: {}\ndata: {value}\n\n",
-        value["type"].as_str().unwrap_or("message")
-    )
 }
 
 /// Spawn a server that answers request 1 with a `read` tool call and request 2
@@ -176,30 +168,6 @@ fn spawn_server(flavor: Flavor) -> Server {
     }
 }
 
-struct Workspace {
-    root: PathBuf,
-}
-
-impl Workspace {
-    fn new(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let root =
-            std::env::temp_dir().join(format!("rpi-http-{tag}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("temp dir");
-        std::fs::write(root.join("hello.txt"), "hello from disk\n").expect("fixture");
-        Workspace { root }
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
 fn config(base_url: String, provider: &str) -> Config {
     Config {
         provider: provider.to_string(),
@@ -208,7 +176,6 @@ fn config(base_url: String, provider: &str) -> Config {
         api_key: Some("test-key".to_string()),
         max_tokens: 256,
         temperature: 0.0,
-        max_steps: 4,
         timeout_secs: 15,
         allow_shell: false,
         // Never let a machine-wide proxy hijack loopback traffic.
@@ -219,7 +186,8 @@ fn config(base_url: String, provider: &str) -> Config {
 
 fn run_turn(flavor: Flavor, provider_id: &str) -> (Vec<Recorded>, String, usize) {
     let server = spawn_server(flavor);
-    let workspace = Workspace::new(provider_id);
+    let workspace = TempWorkspace::new(provider_id);
+    workspace.write("hello.txt", "hello from disk\n");
     let mut config = config(server.base_url.clone(), provider_id);
     config.validate().expect("valid config");
 
@@ -229,14 +197,13 @@ fn run_turn(flavor: Flavor, provider_id: &str) -> (Vec<Recorded>, String, usize)
         system: "test system prompt".to_string(),
         max_tokens: config.max_tokens,
         temperature: config.temperature,
-        max_steps: config.max_steps,
         context_window: config.effective_context_window(),
         auto_compact: config.auto_compact,
         conventions: Vec::new(),
         approval: config.approval,
         max_retries: config.max_retries,
     };
-    let ctx = ToolContext::new(&workspace.root, false);
+    let ctx = ToolContext::new(workspace.path(), false);
     let agent_provider: Arc<dyn Provider> = agent_provider.into();
     let mut agent = Agent::new(agent_provider, ToolRegistry::builtin(false), settings, ctx);
 
@@ -383,7 +350,6 @@ fn http_error_bodies_surface_to_the_user() {
             system: String::new(),
             max_tokens: 64,
             temperature: 0.0,
-            max_steps: 2,
             context_window: config.effective_context_window(),
             auto_compact: false,
             conventions: Vec::new(),
@@ -479,7 +445,6 @@ fn transient_429_is_retried_and_succeeds() {
             system: String::new(),
             max_tokens: 64,
             temperature: 0.0,
-            max_steps: 2,
             context_window: config.effective_context_window(),
             auto_compact: false,
             conventions: Vec::new(),
@@ -572,7 +537,6 @@ fn truncated_sse_stream_before_first_token_is_retried_and_succeeds() {
             system: String::new(),
             max_tokens: 64,
             temperature: 0.0,
-            max_steps: 2,
             context_window: config.effective_context_window(),
             auto_compact: false,
             conventions: Vec::new(),

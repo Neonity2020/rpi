@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Drive the real binary against the mock provider: no API key, no network.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 bin=${RPI_BIN:-./target/debug/rpi}
 if [[ ! -x "$bin" ]]; then
@@ -25,7 +25,7 @@ mkdir -p "$tmp/work" "$tmp/home"
 printf 'hello from the fixture file\n' > "$tmp/work/hello.txt"
 log="$tmp/requests.jsonl"
 
-python3 scripts/mock_server.py --port 0 --log "$log" > "$tmp/server.log" 2>&1 &
+python3 scripts/verify/mock_server.py --port 0 --log "$log" > "$tmp/server.log" 2>&1 &
 srv=$!
 
 port=""

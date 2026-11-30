@@ -1,0 +1,31 @@
+# rpi Architecture
+
+`rpi` is structured as a single Rust crate organized into five strict, unidirectional layers so new providers, tools, governance rules, and CLI commands can be added with minimal merge conflicts and clear module boundaries.
+
+## Dependency Direction
+
+```text
+main.rs
+  └─▶ cli (args, ui, repl/{mod,commands})
+        └─▶ runtime (agent/{mod,loop_runner,retry,undo}, approval, context/{mod,budget,compact}, session)
+              ├─▶ provider (mod, sse, openai, anthropic)
+              ├─▶ tools (mod, fs/{read,write,edit,ls}, search, shell)
+              └─▶ config (mod, presets, env, conventions)
+                    └─▶ core (error, model, diff)
+```
+
+- **`src/core/`** — Provider-neutral data structures (`Message`, `ContentBlock`, `Usage`), flat `Error`/`Result`, and LCS diff / FNV-1a hashing utilities. No HTTP or terminal I/O.
+- **`src/config/`** — Multi-source configuration loading (CLI > env > `.env` > `config.json` > defaults), provider presets (`openai`, `anthropic`, `mimo`), and repository convention discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`).
+- **`src/provider/`** — Wire adapters (`OpenAiProvider`, `AnthropicProvider`), shared WHATWG SSE parser, and retryable transport error classification.
+- **`src/tools/`** — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem (`read`, `write`, `edit`, `ls`), search (`grep`, `find`), and shell (`bash`) tools.
+- **`src/runtime/`** — `Agent` synchronous turn loop, transient retry backoff, approval gating, `/undo` stack, 3-tier context governance, and append-only JSONL session storage.
+- **`src/cli/`** — CLI argument parsing, `Ui` trait (`StreamUi` / `PlainUi`), and `rustyline`-backed interactive REPL + slash commands.
+
+## Testing Pyramid
+
+1. **Inline unit tests (`#[cfg(test)]`)** — White-box tests for pure logic, parsers, and private helpers.
+2. **Integration tests (`tests/`)** — Cross-module contracts sharing `tests/common/`:
+   - `tests/http_e2e.rs` — Loopback TCP wire-format tests for OpenAI & Anthropic.
+   - `tests/agent_flow.rs` — Multi-step tool execution, retries, cancellation, and undo.
+   - `tests/repl_commands.rs` — Non-TTY slash command execution against `Agent` and `Session`.
+3. **Binary verification (`scripts/verify/`)** — End-to-end smoke suite (`smoke.sh`) and PTY `Ctrl+C` probe (`ctrlc_probe.py`) against `mock_server.py`.
