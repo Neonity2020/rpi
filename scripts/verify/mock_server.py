@@ -111,7 +111,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         chunks = []
-        if has_tool_result(payload):
+        last = (payload.get("messages") or [{}])[-1]
+        prompt = last.get("content") if last.get("role") == "user" else None
+        write_paths = {
+            "write hello.txt": "hello.txt",
+            "write outside": "../outside.txt",
+        }
+        write_path = write_paths.get(prompt) if isinstance(prompt, str) else None
+        if has_tool_result(payload) and write_path is None:
             for piece in ("The fixture file says ", "hello from the mock provider."):
                 chunks.append(
                     f"data: {json.dumps({'choices': [{'delta': {'content': piece}}]})}\n\n"
@@ -134,8 +141,12 @@ class Handler(BaseHTTPRequestHandler):
                                             "id": "call_mock_1",
                                             "type": "function",
                                             "function": {
-                                                "name": "read",
-                                                "arguments": '{"path": "hello.txt"}',
+                                                "name": "write" if write_path else "read",
+                                                "arguments": json.dumps(
+                                                    {"path": write_path, "content": "approved"}
+                                                    if write_path
+                                                    else {"path": "hello.txt"}
+                                                ),
                                             },
                                         }
                                     ]

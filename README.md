@@ -21,14 +21,14 @@ See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals o
 
 ## Features
 
-- **Minimal & self-contained**: only 7 direct crate dependencies (`ureq` with `rustls` + `socks-proxy`, `serde`, `serde_json`, `regex`, `rustyline`, `dotenvy`, `ctrlc`)—no OpenSSL system dependency.
+- **Self-contained**: synchronous Rust runtime with TLS via `rustls` and no OpenSSL system dependency.
 - **Multi-provider streaming & retries**: speaks OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo Token Plan over SSE, with automatic non-streaming JSON fallback and cancel-aware exponential backoff (`429`/`5xx`/transient I/O errors).
 - **Approval modes & change visibility**: `auto`, `ask` (interactive confirmation with high-risk re-prompting), and `read-only` modes, inline colored unified diffs on `write`/`edit`, and a session `/undo` stack guarded against external modifications.
 - **Project conventions loading**: automatically discovers `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` from `~/.rpi/` and the repository root down to `cwd` (with per-file/total caps and `--no-conventions` opt-out).
 - **Context governance**: ASCII + CJK-aware token budgeting, automatic Tier-1 pruning of stale tool outputs and Tier-2 conversation compaction before overflowing the model's context window, plus manual `/context` and `/compact`.
 - **Built-in coding tools**: `read`, `write`, `edit`, `ls`, `grep`, `find`, and `bash`, with argument validation, panic containment, and Unix process-group reaping on timeout or `Ctrl+C`.
 - **Resumable transcripts**: every message, tool call/result, and compaction checkpoint is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be listed or resumed with `--resume`, `--session <ID>`, `/sessions`, and `/resume`.
-- **Interactive & scriptable**: rich streaming REPL (`StreamUi`) or pipe-friendly one-shot mode (`PlainUi` writing assistant output to stdout and diagnostics to stderr).
+- **Interactive & scriptable**: full-screen TUI, streaming REPL, and one-shot mode with answers on stdout and diagnostics on stderr.
 
 ## Installation
 
@@ -166,6 +166,8 @@ Each file is capped at `32 KiB` and the combined section at `64 KiB`. Pass `--no
 
 ```bash
 rpi                                     # interactive REPL (default)
+rpi --tui                               # full-screen interactive mode
+rpi --tui --resume                      # reopen the latest saved conversation
 rpi -p "summarise src/lib.rs"           # one-shot mode, answer on stdout
 rpi -r                                  # resume the latest session for this directory
 rpi --session 174                       # resume a session by ID or unique prefix
@@ -180,6 +182,14 @@ rpi -- --flag-like-prompt-text
 ```
 
 All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--session`) accept both `--flag value` and `--flag=value` syntax. Use `-V`/`--version` for the version and `-h`/`--help` for CLI help. In one-shot mode, new session files are only created after a turn completes successfully so failed calls never hijack `--resume`.
+
+### Full-screen TUI
+
+Run `rpi --tui` in a terminal. Enter submits the prompt. Alt+Enter inserts a newline, and multiline paste stays in the draft until you send it. Type `/` to filter commands, use ↑/↓ to select one, and press Tab to complete it.
+
+Page Up and Page Down scroll the transcript. Ctrl+End follows live output again. F2 toggles details for the latest tool call above the bottom of the viewport. With `--approval ask`, the approval panel shows the tool arguments, warnings, and any diff. Use `y` to allow once, `a` to allow for the session when offered, `n` to deny, and Esc to cancel.
+
+Ctrl+C cancels an active turn and keeps its next-prompt draft. With an empty prompt, two presses within two seconds exit. Ctrl+D exits from an empty prompt. New conversations are saved after their first completed turn. `--resume` skips empty transcripts and `--session <ID>` opens a specific transcript.
 
 ### Interactive REPL Commands
 

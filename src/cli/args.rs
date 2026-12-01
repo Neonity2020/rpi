@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 #[derive(Default, Debug)]
 pub struct Cli {
     pub print: bool,
+    pub tui: bool,
     pub resume: bool,
     pub no_color: bool,
     pub no_conventions: bool,
@@ -34,6 +35,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
             "-h" | "--help" => cli.help = true,
             "-V" | "--version" => cli.version = true,
             "-p" | "--print" => cli.print = true,
+            "--tui" => cli.tui = true,
             "--resume" | "-r" => cli.resume = true,
             "--session" => cli.session = Some(next_value(&mut args, &arg)?),
             "--no-color" => cli.no_color = true,
@@ -90,6 +92,11 @@ fn next_value(
 
 /// Reject mutually exclusive CLI flags.
 pub fn validate_cli_conflicts(cli: &Cli) -> Result<()> {
+    if cli.tui && (cli.print || !cli.prompt.is_empty()) {
+        return Err(Error::Config(
+            "--tui requires an interactive session without a command-line prompt".into(),
+        ));
+    }
     if cli.resume && cli.session.is_some() {
         return Err(Error::Config(
             "cannot combine --resume with --session; specify only one".to_string(),
@@ -137,6 +144,7 @@ OPTIONS:
     -p, --print                one-shot mode (also implied by a bare prompt)
     -r, --resume               resume the most recent session for this directory
         --session <ID>         resume a specific session (exact id or unique prefix)
+        --tui                  open the full-screen terminal interface
     -m, --model <MODEL>        model id (overrides config/env)
         --provider <NAME>      openai | anthropic | mimo
         --env-file <PATH>      load variables from this file instead of ./.env

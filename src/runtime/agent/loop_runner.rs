@@ -25,9 +25,13 @@ impl Agent {
     pub fn compact(
         &mut self,
         focus: Option<&str>,
-        _ui: &mut dyn Ui,
+        ui: &mut dyn Ui,
     ) -> Result<Option<CompactionReport>> {
         self.cancel.store(false, Ordering::SeqCst);
+        ui.on_turn_start();
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
         let before_messages = self.messages.len();
         let before_tokens = self.context_stats().effective_tokens();
         let keep_recent_tokens = (self.settings.context_window / 4).clamp(2_000, 24_000);
@@ -92,6 +96,10 @@ impl Agent {
         let mut compacted = false;
         let mut auto_compacted_llm = false;
         self.cancel.store(false, Ordering::SeqCst);
+        ui.on_turn_start();
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
         let started = Instant::now();
         let usage_before = self.usage;
         self.messages.push(Message::user(input));
@@ -238,6 +246,9 @@ impl Agent {
             }
         }
 
+        if self.cancel.load(Ordering::SeqCst) {
+            return ToolOutcome::err("interrupted by user");
+        }
         let undo_prep = if matches!(name, "write" | "edit") {
             self.prepare_undo(input)
         } else {

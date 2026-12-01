@@ -1,9 +1,12 @@
 //! CLI dispatch, terminal presentation, and interactive REPL.
 
 pub mod args;
+mod conversation;
 pub mod repl;
+mod tui;
 pub mod ui;
 
+use std::io::IsTerminal;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -37,6 +40,13 @@ pub fn run() -> Result<()> {
         eprintln!("rpi: loaded env from {}", path.display());
     }
 
+    validate_cli_conflicts(&cli)?;
+    if cli.tui && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err(Error::Config(
+            "--tui requires an interactive terminal on stdin and stdout".into(),
+        ));
+    }
+
     let prompt = cli.prompt.join(" ");
     let interactive_mode = prompt.trim().is_empty() && !cli.print;
     if !interactive_mode && prompt.trim().is_empty() {
@@ -47,7 +57,6 @@ pub fn run() -> Result<()> {
     }
 
     let cwd = std::env::current_dir()?;
-    validate_cli_conflicts(&cli)?;
     let mut config = Config::load_with_cli(cli.provider.as_deref(), cli.model.as_deref())?;
     if cli.no_conventions {
         config.load_conventions = false;
@@ -83,70 +92,37 @@ pub fn run() -> Result<()> {
         eprintln!("rpi: warning: cannot install Ctrl+C handler: {error}");
     }
 
-    if interactive_mode {
-        let (mut session, mut persisted) = if let Some(id) = cli.session.as_deref() {
-            match Session::load_by_id(&cwd, id)? {
-                Some((session, messages)) => {
-                    let count = messages.len();
-                    agent.set_messages(messages);
-                    (session, count)
-                }
-                None => {
-                    return Err(Error::Session(format!(
-                        "session '{id}' not found (run /sessions in interactive mode to list)"
-                    )));
-                }
-            }
-        } else if cli.resume {
-            match Session::load_latest(&cwd)? {
-                Some((session, messages)) => {
-                    let count = messages.len();
-                    agent.set_messages(messages);
-                    (session, count)
-                }
-                None => (Session::create(&cwd, &config.model)?, 0),
-            }
-        } else {
-            (Session::create(&cwd, &config.model)?, 0)
-        };
-        let mut stream_ui = StreamUi::new(Style::detect(cli.no_color));
-        return repl::run(
-            &mut agent,
-            &mut session,
-            &mut stream_ui,
-            &config,
-            &mut persisted,
-        );
-    }
-
-    // One-shot mode: answer on stdout, tool activity on stderr. Defer creating
-    // a new session file until the turn succeeds so failed calls do not leave
-    // empty transcripts that hijack `--resume`.
-    let existing_session = if let Some(id) = cli.session.as_deref() {
-        match Session::load_by_id(&cwd, id)? {
-            Some((session, messages)) => {
-                agent.set_messages(messages);
-                Some(session)
-            }
-            None => {
-                return Err(Error::Session(format!(
-                    "session '{id}' not found (run /sessions in interactive mode to list)"
-                )));
-            }
-        }
+    let loaded = if let Some(id) = cli.session.as_deref() {
+        Some(Session::load_by_id(&cwd, id)?.ok_or_else(|| {
+            Error::Session(format!(
+                "session '{id}' not found (run /sessions in interactive mode to list)"
+            ))
+        })?)
     } else if cli.resume {
-        match Session::load_latest(&cwd)? {
-            Some((session, messages)) => {
-                agent.set_messages(messages);
-                Some(session)
-            }
-            None => None,
-        }
+        Session::load_latest(&cwd)?
     } else {
         None
     };
+    let existing_session = loaded.map(|(session, messages)| {
+        agent.set_messages(messages);
+        session
+    });
+    let style = Style::detect(cli.no_color);
+    if interactive_mode {
+        let persisted = agent.messages().len();
+        let mut conversation = conversation::Conversation::new(cwd, existing_session, persisted)?;
+        if cli.tui {
+            return tui::run(agent, conversation, config, style.color);
+        }
+        return repl::run_interactive(
+            &mut agent,
+            &mut conversation,
+            &mut StreamUi::new(style),
+            &config,
+        );
+    }
 
-    let mut plain_ui = PlainUi::new(Style::detect(cli.no_color));
+    let mut plain_ui = PlainUi::new(style);
     let snapshot = agent.messages().len();
     let report = agent.run_turn(&prompt, &mut plain_ui)?;
     let session = match existing_session {

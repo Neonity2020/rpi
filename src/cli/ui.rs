@@ -14,6 +14,9 @@ use crate::tools::ToolOutcome;
 
 /// What the agent reports while working.
 pub trait Ui {
+    /// A turn or explicit compaction is starting after cancellation was reset.
+    fn on_turn_start(&mut self) {}
+
     /// Incremental assistant text.
     fn on_text(&mut self, _chunk: &str) {}
 

@@ -7,7 +7,7 @@ Thanks for your interest in contributing to `rpi`! This guide covers the project
 `rpi` aims to stay **small, readable, and dependency-light**:
 
 - **Synchronous core**: There is no async runtime (`tokio` / `async-std`). Blocking HTTP streaming (`ureq`) and sequential tool execution keep the control flow easy to trace and debug.
-- **Minimal dependencies**: `Cargo.toml` currently uses 7 direct crates (`ctrlc`, `dotenvy`, `regex`, `rustyline`, `serde`, `serde_json`, `ureq` with `rustls` + `socks-proxy`). Please justify any new dependency carefully—avoid heavy transitive trees or native C/OpenSSL requirements.
+- **Focused dependencies**: The CLI uses `rustyline` for the REPL, Ratatui and Crossterm for the TUI, and `ureq` with Rustls for HTTP. Keep new dependencies compatible with the minimum Rust version.
 - **Thin binary, testable library**: Everything testable lives in the `rpi` library crate (`src/lib.rs`); `src/main.rs` is limited to CLI flag parsing and top-level wiring.
 - **Fail gracefully to the model**: Tool argument or execution errors should produce `ToolOutcome::err(...)` rather than panicking or aborting the session, allowing the LLM to self-correct.
 

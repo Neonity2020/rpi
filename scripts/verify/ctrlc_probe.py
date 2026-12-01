@@ -43,7 +43,7 @@ def _become_session_leader() -> None:
 
 
 class Session:
-    def __init__(self, binary: str, work: str, home: str, base_url: str):
+    def __init__(self, binary: str, work: str, home: str, base_url: str, *args: str):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         env = dict(os.environ)
@@ -58,7 +58,7 @@ class Session:
         )
         self.master = master
         self.proc = subprocess.Popen(
-            [binary],
+            [binary, *args],
             stdin=slave,
             stdout=slave,
             stderr=slave,

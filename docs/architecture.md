@@ -6,7 +6,7 @@
 
 ```text
 main.rs
-  └─▶ cli (args, ui, repl/{mod,commands})
+  └─▶ cli (args, ui, conversation, repl, tui)
         └─▶ runtime (agent/{mod,loop_runner,retry,undo}, approval, context/{mod,budget,compact}, session)
               ├─▶ provider (mod, sse, openai, anthropic)
               ├─▶ tools (mod, fs/{read,write,edit,ls}, search, shell)
@@ -19,7 +19,11 @@ main.rs
 - **`src/provider/`** — Wire adapters (`OpenAiProvider`, `AnthropicProvider`), shared WHATWG SSE parser, and retryable transport error classification.
 - **`src/tools/`** — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem (`read`, `write`, `edit`, `ls`), search (`grep`, `find`), and shell (`bash`) tools.
 - **`src/runtime/`** — `Agent` synchronous turn loop, transient retry backoff, approval gating, `/undo` stack, 3-tier context governance, and append-only JSONL session storage.
-- **`src/cli/`** — CLI argument parsing, `Ui` trait (`StreamUi` / `PlainUi`), and `rustyline`-backed interactive REPL + slash commands.
+- **`src/cli/`** — CLI argument parsing, the `Ui` trait, the `rustyline` REPL, and the full-screen Ratatui frontend. The interactive frontends share slash commands and transcript persistence.
+
+## TUI execution
+
+The TUI event loop owns terminal input, drawing, and the prompt draft. A worker owns the synchronous Agent, approval decisions, and transcript writes. The `Ui` adapter sends events to the renderer and waits for an explicit decision when a tool requires approval. Cancellation and terminal shutdown release that wait.
 
 ## Testing Pyramid
 
@@ -28,4 +32,4 @@ main.rs
    - `tests/http_e2e.rs` — Loopback TCP wire-format tests for OpenAI & Anthropic.
    - `tests/agent_flow.rs` — Multi-step tool execution, retries, cancellation, and undo.
    - `tests/repl_commands.rs` — Non-TTY slash command execution against `Agent` and `Session`.
-3. **Binary verification (`scripts/verify/`)** — End-to-end smoke suite (`smoke.sh`) and PTY `Ctrl+C` probe (`ctrlc_probe.py`) against `mock_server.py`.
+3. **Binary verification (`scripts/verify/`)** — End-to-end smoke suite (`smoke.sh`), REPL Ctrl+C probe (`ctrlc_probe.py`), and full-screen TUI probe (`tui_probe.py`) against `mock_server.py`.

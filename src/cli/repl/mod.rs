@@ -4,7 +4,7 @@
 //! slash command or hands the text to the agent, then persists the new
 //! transcript entries. Ctrl+C cancels the prompt, Ctrl+D exits.
 
-mod commands;
+pub(super) mod commands;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -14,10 +14,11 @@ use rustyline::error::ReadlineError;
 
 use crate::agent::Agent;
 use crate::approval::ApprovalMode;
+use crate::cli::conversation::{Conversation, run_prompt};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::session::Session;
-use crate::ui::{StreamUi, Ui, format_duration};
+use crate::ui::{StreamUi, Ui};
 
 use commands::{ReplConfig, command, format_bytes};
 
@@ -40,6 +41,20 @@ pub fn run(
     config: &Config,
     persisted: &mut usize,
 ) -> Result<()> {
+    let mut conversation =
+        Conversation::new(session.cwd.clone(), Some(session.clone()), *persisted)?;
+    let result = run_interactive(agent, &mut conversation, ui, config);
+    *session = conversation.ensure_saved(agent.model())?.clone();
+    *persisted = conversation.persisted;
+    result
+}
+
+pub(super) fn run_interactive(
+    agent: &mut Agent,
+    conversation: &mut Conversation,
+    ui: &mut StreamUi,
+    config: &Config,
+) -> Result<()> {
     let history = history_path();
     if let Some(path) = &history
         && let Some(parent) = path.parent()
@@ -52,7 +67,7 @@ pub fn run(
         let _ = editor.load_history(path);
     }
 
-    banner(agent, session, ui, config, *persisted);
+    banner(agent, conversation, ui, config);
     let mut config = ReplConfig::new(config);
     let mut last_interrupt: Option<Instant> = None;
 
@@ -66,12 +81,12 @@ pub fn run(
                 }
                 let _ = editor.add_history_entry(text.as_str());
                 if text.starts_with('/') {
-                    if !command(&text, agent, session, ui, &mut config, persisted)? {
+                    if !command(&text, agent, conversation, ui, &mut config)? {
                         break;
                     }
                     continue;
                 }
-                run_prompt(&text, agent, session, ui, persisted);
+                run_prompt(&text, agent, conversation, ui);
             }
             Err(ReadlineError::Interrupted) => {
                 // First Ctrl+C clears the line; a quick second one quits, the
@@ -113,10 +128,15 @@ pub fn dispatch_command(
     persisted: &mut usize,
 ) -> Result<bool> {
     let mut repl_config = ReplConfig::new(config);
-    command(text, agent, session, ui, &mut repl_config, persisted)
+    let mut conversation =
+        Conversation::new(session.cwd.clone(), Some(session.clone()), *persisted)?;
+    let result = command(text, agent, &mut conversation, ui, &mut repl_config)?;
+    *session = conversation.ensure_saved(agent.model())?.clone();
+    *persisted = conversation.persisted;
+    Ok(result)
 }
 
-fn banner(agent: &Agent, session: &Session, ui: &mut StreamUi, config: &Config, persisted: usize) {
+fn banner(agent: &Agent, conversation: &Conversation, ui: &mut StreamUi, config: &Config) {
     let style = ui.style();
     let title = format!(
         "rpi {} — {} via {}",
@@ -134,7 +154,7 @@ fn banner(agent: &Agent, session: &Session, ui: &mut StreamUi, config: &Config, 
         "{}",
         style.dim(&format!(
             "cwd {}   tools {}{}{}",
-            session.cwd.display(),
+            conversation.cwd.display(),
             agent.tool_names().join(", "),
             if config.allow_shell {
                 ""
@@ -144,10 +164,12 @@ fn banner(agent: &Agent, session: &Session, ui: &mut StreamUi, config: &Config, 
             mode_note
         ))
     );
-    println!(
-        "{}",
-        style.dim(&format!("session {}", session.path.display()))
-    );
+    if let Some(session) = &conversation.saved {
+        println!(
+            "{}",
+            style.dim(&format!("session {}", session.path.display()))
+        );
+    }
     if !agent.conventions().is_empty() {
         let items: Vec<String> = agent
             .conventions()
@@ -159,57 +181,14 @@ fn banner(agent: &Agent, session: &Session, ui: &mut StreamUi, config: &Config, 
             style.dim(&format!("conventions {}", items.join(", ")))
         );
     }
-    if persisted > 0 {
+    if conversation.persisted > 0 {
         ui.on_notice(&format!(
-            "resumed {persisted} messages from the previous session"
+            "resumed {} messages from the previous session",
+            conversation.persisted
         ));
     }
     ui.on_notice("type /help for commands, Ctrl+D to exit");
     println!();
-}
-
-/// Handle one prompt: run the turn, then persist whatever it produced.
-fn run_prompt(
-    text: &str,
-    agent: &mut Agent,
-    session: &mut Session,
-    ui: &mut StreamUi,
-    persisted: &mut usize,
-) {
-    match agent.run_turn(text, ui) {
-        Ok(report) => {
-            if report.compacted {
-                match session.append_compaction(agent.messages()) {
-                    Ok(()) => *persisted = agent.messages().len(),
-                    Err(e) => ui.on_notice(&format!("warning: session not saved: {e}")),
-                }
-            } else {
-                for message in &agent.messages()[*persisted..] {
-                    if let Err(e) = session.append(message) {
-                        ui.on_notice(&format!("warning: session not saved: {e}"));
-                        break;
-                    }
-                    *persisted += 1;
-                }
-            }
-            ui.on_notice(&format!(
-                "· {} step{}, {} tool call{}, {} tokens, {}",
-                report.steps,
-                plural(report.steps),
-                report.tool_calls,
-                plural(report.tool_calls),
-                report.usage.total(),
-                format_duration(report.elapsed)
-            ));
-        }
-        // The agent already rolled the transcript back for this turn.
-        Err(Error::Cancelled) => ui.on_notice("interrupted; turn rolled back"),
-        Err(e) => ui.on_notice(&format!("error: {e}")),
-    }
-}
-
-fn plural(count: usize) -> &'static str {
-    if count == 1 { "" } else { "s" }
 }
 
 #[cfg(test)]

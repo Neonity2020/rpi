@@ -2,19 +2,19 @@
 
 use crate::agent::Agent;
 use crate::approval::ApprovalMode;
+use crate::cli::conversation::Conversation;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::provider;
-use crate::session::Session;
 use crate::ui::Ui;
 
-pub(super) struct ReplConfig<'a> {
+pub(in crate::cli) struct ReplConfig<'a> {
     startup: &'a Config,
     pub(super) active: Config,
 }
 
 impl<'a> ReplConfig<'a> {
-    pub(super) fn new(startup: &'a Config) -> Self {
+    pub(in crate::cli) fn new(startup: &'a Config) -> Self {
         Self {
             startup,
             active: startup.clone(),
@@ -62,13 +62,12 @@ pub(super) const MODEL_USAGE: &str =
     "usage: /model [<model> | <provider> <model>] (openai, anthropic, mimo)";
 
 /// Handle a slash command. Returns `false` when the session should end.
-pub(super) fn command(
+pub(in crate::cli) fn command(
     text: &str,
     agent: &mut Agent,
-    session: &mut Session,
+    conversation: &mut Conversation,
     ui: &mut dyn Ui,
     config: &mut ReplConfig<'_>,
-    persisted: &mut usize,
 ) -> Result<bool> {
     let mut parts = text.splitn(2, char::is_whitespace);
     let name = parts.next().unwrap_or_default();
@@ -80,15 +79,10 @@ pub(super) fn command(
         }
         "/exit" | "/quit" | "/q" => return Ok(false),
         "/clear" => {
-            let cwd = session.cwd.clone();
             agent.clear();
             agent.clear_undo();
-            *session = match session.path.parent() {
-                Some(dir) => Session::create_in(dir, &cwd, agent.model())?,
-                None => Session::create(&cwd, agent.model())?,
-            };
-            *persisted = 0;
-            ui.on_notice("conversation cleared; started a new session file");
+            conversation.clear();
+            ui.on_notice("conversation cleared");
         }
         "/model" => {
             if arg.is_empty() {
@@ -113,7 +107,11 @@ pub(super) fn command(
             ui.on_notice(&format!("tools: {}", agent.tool_names().join(", ")));
         }
         "/session" => {
-            ui.on_notice(&format!("file: {}", session.path.display()));
+            if let Some(session) = &conversation.saved {
+                ui.on_notice(&format!("file: {}", session.path.display()));
+            } else {
+                ui.on_notice("session will be saved after the first completed turn");
+            }
             ui.on_notice(&format!("messages: {}", agent.messages().len()));
         }
         "/usage" | "/tokens" => {
@@ -179,8 +177,8 @@ pub(super) fn command(
             let focus = (!arg.is_empty()).then_some(arg);
             match agent.compact(focus, ui) {
                 Ok(Some(report)) => {
-                    match session.append_compaction(agent.messages()) {
-                        Ok(()) => *persisted = agent.messages().len(),
+                    match conversation.persist(agent, true) {
+                        Ok(()) => {}
                         Err(e) => ui.on_notice(&format!("warning: session not saved: {e}")),
                     }
                     let kind = if report.used_llm_summary {
@@ -207,7 +205,7 @@ pub(super) fn command(
         }
         "/conventions" => {
             if arg == "reload" {
-                let files = agent.reload_conventions(&config.active, &session.cwd);
+                let files = agent.reload_conventions(&config.active, &conversation.cwd);
                 if files.is_empty() {
                     ui.on_notice("conventions reloaded: none found");
                 } else {
@@ -284,15 +282,20 @@ pub(super) fn command(
             Err(usage) => ui.on_notice(usage),
         },
         "/sessions" => {
-            let listed = match session.path.parent() {
-                Some(dir) => Session::list_recent_in(dir, Some(15))?,
-                None => Session::list_recent(&session.cwd, 15)?,
-            };
+            let listed = conversation.recent(15)?;
             if listed.is_empty() {
                 ui.on_notice("no saved sessions for this directory");
             } else {
                 for item in listed {
-                    let marker = if item.id == session.id { "*" } else { " " };
+                    let marker = if conversation
+                        .saved
+                        .as_ref()
+                        .is_some_and(|session| session.id == item.id)
+                    {
+                        "*"
+                    } else {
+                        " "
+                    };
                     let model = if item.model.is_empty() {
                         "-"
                     } else {
@@ -309,21 +312,15 @@ pub(super) fn command(
             if arg.is_empty() {
                 ui.on_notice("usage: /resume <session-id-or-prefix> (see /sessions)");
             } else {
-                let loaded = match session.path.parent() {
-                    Some(dir) => Session::load_by_id_in(dir, &session.cwd, arg),
-                    None => Session::load_by_id(&session.cwd, arg),
-                };
-                match loaded {
+                match conversation.load(arg) {
                     Ok(Some((new_session, messages))) => {
-                        *persisted = messages.len();
+                        let count = messages.len();
+                        let id = new_session.id.clone();
                         agent.set_messages(messages);
                         agent.clear_undo();
                         agent.clear_always_allowed();
-                        *session = new_session;
-                        ui.on_notice(&format!(
-                            "resumed session {} ({} messages)",
-                            session.id, *persisted
-                        ));
+                        conversation.resume(new_session, count);
+                        ui.on_notice(&format!("resumed session {id} ({count} messages)"));
                     }
                     Ok(None) => ui.on_notice(&format!("session '{arg}' not found")),
                     Err(e) => ui.on_notice(&format!("{e}")),

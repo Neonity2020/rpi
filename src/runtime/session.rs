@@ -89,27 +89,41 @@ impl Session {
         fs::create_dir_all(dir)
             .map_err(|e| Error::Session(format!("cannot create {}: {e}", dir.display())))?;
         let now = now_millis();
-        let mut id = now.to_string();
-        let mut path = dir.join(format!("{id}.jsonl"));
-        // Two sessions can start within the same millisecond.
-        let mut suffix = 1;
-        while path.exists() {
-            id = format!("{now}-{suffix}");
-            path = dir.join(format!("{id}.jsonl"));
-            suffix += 1;
+        let mut suffix = 0u64;
+        loop {
+            let id = if suffix == 0 {
+                now.to_string()
+            } else {
+                format!("{now}-{suffix}")
+            };
+            let path = dir.join(format!("{id}.jsonl"));
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    continue;
+                }
+                Err(error) => {
+                    return Err(Error::Session(format!(
+                        "cannot create {}: {error}",
+                        path.display()
+                    )));
+                }
+            };
+            let header = Header {
+                kind: "header".into(),
+                version: SESSION_VERSION,
+                id: id.clone(),
+                cwd: cwd.display().to_string(),
+                created: now,
+                model: model.to_string(),
+            };
+            let line = serde_json::to_string(&header)?;
+            writeln!(file, "{line}").map_err(|error| {
+                Error::Session(format!("cannot write {}: {error}", path.display()))
+            })?;
+            return Ok(Session { id, path, cwd });
         }
-        let header = Header {
-            kind: "header".to_string(),
-            version: SESSION_VERSION,
-            id: id.clone(),
-            cwd: cwd.display().to_string(),
-            created: now,
-            model: model.to_string(),
-        };
-        let line = serde_json::to_string(&header)?;
-        fs::write(&path, format!("{line}\n"))
-            .map_err(|e| Error::Session(format!("cannot write {}: {e}", path.display())))?;
-        Ok(Session { id, path, cwd })
     }
 
     /// Append one message.
@@ -163,52 +177,26 @@ impl Session {
         Ok(parse_messages(&text))
     }
 
-    /// Load the most recent session for `cwd`, if one exists.
+    /// Load the most recent non-empty session for `cwd`, if one exists.
     pub fn load_latest(cwd: &Path) -> Result<Option<(Session, Vec<Message>)>> {
         let dir = sessions_dir(cwd)?;
         Session::load_latest_in(&dir, cwd)
     }
 
-    /// Load the most recent session in an explicit directory.
+    /// Load the most recent non-empty session in an explicit directory.
     pub fn load_latest_in(dir: &Path, cwd: &Path) -> Result<Option<(Session, Vec<Message>)>> {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(None);
-        };
-        let mut best: Option<((u128, u64), PathBuf)> = None;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
-            let key = parse_session_key(&stem);
-            let better = match &best {
-                Some((current, _)) => key > *current,
-                None => true,
+        for (_, id, path) in session_candidates(dir) {
+            let session = Session {
+                id,
+                path,
+                cwd: cwd.to_path_buf(),
             };
-            if better {
-                best = Some((key, path));
+            let messages = session.messages()?;
+            if !messages.is_empty() {
+                return Ok(Some((session, messages)));
             }
         }
-        let Some((_, path)) = best else {
-            return Ok(None);
-        };
-        let id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("session")
-            .to_string();
-        let session = Session {
-            id,
-            path,
-            cwd: cwd.to_path_buf(),
-        };
-        let messages = session.messages()?;
-        Ok(Some((session, messages)))
+        Ok(None)
     }
 
     /// List sessions for `cwd`, newest first.
@@ -233,27 +221,8 @@ impl Session {
         if limit == Some(0) {
             return Ok(Vec::new());
         }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(Vec::new());
-        };
-        let mut candidates: Vec<((u128, u64), String, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("session")
-                .to_string();
-            let key = parse_session_key(&id);
-            candidates.push((key, id, path));
-        }
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-
         let mut items = Vec::new();
-        for (key, id, path) in candidates {
+        for (key, id, path) in session_candidates(dir) {
             if let Some(max) = limit
                 && items.len() >= max
             {
@@ -442,6 +411,29 @@ pub fn slug(cwd: &Path) -> String {
     } else {
         slug.to_string()
     }
+}
+
+fn session_candidates(dir: &Path) -> Vec<((u128, u64), String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<((u128, u64), String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session")
+            .to_string();
+        let key = parse_session_key(&id);
+        candidates.push((key, id, path));
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    candidates
 }
 
 fn parse_session_key(stem: &str) -> (u128, u64) {

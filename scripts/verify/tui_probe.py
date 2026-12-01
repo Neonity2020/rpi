@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Exercise the full-screen client through a real PTY and the loopback provider."""
+
+import argparse
+from collections.abc import Callable
+import fcntl
+import os
+from pathlib import Path
+import struct
+import tempfile
+import termios
+import time
+
+from ctrlc_probe import REPO, Session, session_files, start_mock
+
+MOCK_ANSWER = "hello from the mock provider."
+
+
+def expect(session: Session, text: str, after: int = 0) -> None:
+    deadline = time.monotonic() + 12
+    # Empty cells can be drawn by moving the cursor instead of printing spaces.
+    expected = "".join(text.split())
+    while time.monotonic() < deadline:
+        session.drain(0.1)
+        if expected in "".join(session.text()[after:].split()):
+            return
+        if session.proc.poll() is not None:
+            break
+    raise AssertionError(f"expected {text!r}, got {session.text()[after:][-1600:]!r}")
+
+
+def wait_for_session(session: Session, ready: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        session.drain(0.1)
+        if ready():
+            session.drain(0.25)
+            return
+        if session.proc.poll() is not None:
+            break
+    raise AssertionError(f"turn was not persisted: {session.text()[-1600:]!r}")
+
+
+def expect_exit(session: Session) -> None:
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        session.drain(0.1)
+        if session.proc.poll() is not None:
+            assert session.proc.returncode == 0, session.text()[-1600:]
+            return
+    raise AssertionError(f"TUI did not exit: {session.text()[-1600:]!r}")
+
+
+def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
+    session = Session(binary, str(work), str(home), base_url, "--tui", "--approval", "ask")
+    try:
+        expect(session, "Ready")
+        assert b"\x1b[?1049h" in session.out, "alternate screen was not enabled"
+        session.send(b"read hello.txt\r")
+        expect(session, "Working")
+        session.send(b"\x03")
+        expect(session, "interrupted; turn rolled back")
+        assert not session_files(str(home)), "a cancelled first turn created a transcript"
+
+        # Shrink the terminal before sending a multiline CJK prompt via bracketed paste.
+        fcntl.ioctl(session.master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 76, 0, 0))
+        offset = len(session.text())
+        expect(session, "Ready", offset)
+        offset = len(session.text())
+        session.send("\x1b[200~你好\nread hello.txt\x1b[201~".encode())
+        expect(session, "你好", offset)
+        session.send(b"\r")
+        def first_turn_saved() -> bool:
+            paths = session_files(str(home))
+            return bool(paths) and MOCK_ANSWER in Path(paths[0]).read_text()
+
+        wait_for_session(session, first_turn_saved)
+        paths = session_files(str(home))
+        assert len(paths) == 1
+        saved = Path(paths[0]).read_text()
+        assert "你好\\nread hello.txt" in saved
+        assert MOCK_ANSWER in saved
+
+        offset = len(session.text())
+        session.send(b"write hello.txt\r")
+        expect(session, "Tool approval", offset)
+        assert (work / "hello.txt").read_text() == "fixture"
+        session.send(b"y")
+        wait_for_session(session, lambda: Path(paths[0]).read_text().count(MOCK_ANSWER) == 2)
+        assert (work / "hello.txt").read_text() == "approved"
+
+        offset = len(session.text())
+        session.send(b"write outside\r")
+        expect(session, "High-risk approval", offset)
+        session.send(b"a")
+        session.drain(0.25)
+        assert not (work.parent / "outside.txt").exists()
+        session.send(b"\x03")
+        expect(session, "interrupted; turn rolled back", offset)
+        assert not (work.parent / "outside.txt").exists()
+
+        offset = len(session.text())
+        session.send(b"/con")
+        expect(session, "/context", offset)
+        session.send(b"\t\r")
+        expect(session, "window:", offset)
+        session.drain(0.2)
+        session.send(b"/exit\r")
+        expect_exit(session)
+        assert b"\x1b[?1049l" in session.out, "alternate screen was not restored"
+    finally:
+        session.close()
+
+    # An empty legacy transcript must not shadow the populated conversation.
+    empty = Path(paths[0]).with_name("9999999999999.jsonl")
+    empty.write_text('{"type":"header","model":"mock"}\n')
+    resumed = Session(binary, str(work), str(home), base_url, "--tui", "--resume")
+    try:
+        expect(resumed, MOCK_ANSWER)
+        resumed.send(b"\x04")
+        expect_exit(resumed)
+    finally:
+        resumed.close()
+    assert len(session_files(str(home))) == 2
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bin", default=os.path.join(REPO, "target/debug/rpi"))
+    args = parser.parse_args()
+    mock, base_url = start_mock(0.25)
+    try:
+        with tempfile.TemporaryDirectory(prefix="rpi-tui-") as directory:
+            work = Path(directory) / "work"
+            home = Path(directory) / "home"
+            work.mkdir()
+            home.mkdir()
+            (work / "hello.txt").write_text("fixture")
+            verify(os.path.abspath(args.bin), work, home, base_url)
+    finally:
+        mock.kill()
+        mock.wait(timeout=5)
+    print("TUI PTY checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
