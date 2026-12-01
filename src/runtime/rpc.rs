@@ -16,7 +16,7 @@ use crate::approval::{ApprovalDecision, ApprovalMode, ApprovalRequest};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::provider::{self, Provider};
-use crate::session::{Session, SessionSummary};
+use crate::session::{Session, SessionPersistence, SessionSummary};
 use crate::tools::{ToolContext, ToolOutcome, ToolRegistry};
 use crate::ui::Ui;
 
@@ -27,20 +27,31 @@ struct RpcSession {
     config: Config,
     session: Session,
     agent: Agent,
-    persisted: usize,
+    persistence: SessionPersistence,
+}
+
+impl RpcSession {
+    fn persist(&mut self, compacted: bool) -> Result<()> {
+        self.persistence
+            .save(&self.session, self.agent.messages(), compacted)
+    }
 }
 
 struct DiscardUi;
 
 impl Ui for DiscardUi {}
 
+struct ActiveTurn {
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
+
 struct RpcRuntime {
     cwd: PathBuf,
     config: Config,
     session: Mutex<Option<Arc<Mutex<RpcSession>>>>,
     session_id: Mutex<Option<String>>,
-    active_turn: Mutex<Option<String>>,
-    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    active_turn: Mutex<Option<ActiveTurn>>,
     approvals: Mutex<HashMap<String, Sender<ApprovalDecision>>>,
     output: Mutex<std::io::Stdout>,
     next_approval: AtomicU64,
@@ -79,6 +90,7 @@ struct RpcUi {
     runtime: Arc<RpcRuntime>,
     session_id: String,
     turn_id: String,
+    cancel: Arc<AtomicBool>,
     next_tool_call: u64,
     active_tool_call_id: Option<String>,
 }
@@ -157,14 +169,7 @@ impl Ui for RpcUi {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(request_id.clone(), sender);
-        if self
-            .runtime
-            .cancel
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .is_some_and(|cancel| cancel.load(Ordering::SeqCst))
-        {
+        if self.cancel.load(Ordering::SeqCst) {
             self.runtime
                 .approvals
                 .lock()
@@ -196,7 +201,6 @@ pub fn run(config: Config, cwd: &Path) -> Result<()> {
         session: Mutex::new(None),
         session_id: Mutex::new(None),
         active_turn: Mutex::new(None),
-        cancel: Mutex::new(None),
         approvals: Mutex::new(HashMap::new()),
         output: Mutex::new(std::io::stdout()),
         next_approval: AtomicU64::new(1),
@@ -234,7 +238,7 @@ pub fn run(config: Config, cwd: &Path) -> Result<()> {
             runtime.fail(id, code, error.to_string())?;
         }
     }
-    interrupt_active(&runtime);
+    interrupt_active(&runtime, None);
     Ok(())
 }
 
@@ -279,7 +283,7 @@ fn handle_request(runtime: &Arc<RpcRuntime>, id: Value, method: &str, params: Va
         "approval/respond" => respond_to_approval(runtime, id, params),
         "session/stop" => stop_session(runtime, id, params),
         "shutdown" => {
-            interrupt_active(runtime);
+            interrupt_active(runtime, None);
             runtime.respond(id, json!({}))
         }
         _ => runtime.fail(id, -32601, format!("Method not found: {method}")),
@@ -301,13 +305,20 @@ fn apply_provider_and_model(
     let mut next = if !provider_changed {
         base.clone()
     } else if target_provider == startup.provider {
-        startup.clone()
+        Config {
+            provider: startup.provider.clone(),
+            model: startup.model.clone(),
+            base_url: startup.base_url.clone(),
+            api_key: startup.api_key.clone(),
+            ..base.clone()
+        }
     } else {
         let mut switched = Config {
             provider: target_provider,
             base_url: None,
             api_key: None,
-            ..startup.clone()
+            model: startup.model.clone(),
+            ..base.clone()
         };
         if let Some(default_model) = crate::config::default_model(&switched.provider) {
             switched.model = default_model.to_string();
@@ -380,7 +391,6 @@ fn start_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<
     );
     agent.set_messages(messages.clone());
     let message_count = messages.len();
-    let cancel = agent.cancel_handle();
     let response_provider = agent_config.provider.clone();
     let response_model = agent_config.model.clone();
     let response_approval = agent_config.approval.to_string();
@@ -389,17 +399,13 @@ fn start_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<
         config: agent_config,
         session,
         agent,
-        persisted: message_count,
+        persistence: SessionPersistence::new(message_count),
     };
     *slot = Some(Arc::new(Mutex::new(session_state)));
     *runtime
         .session_id
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(session_id.clone());
-    *runtime
-        .cancel
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(cancel);
     runtime.respond(
         id,
         json!({
@@ -464,30 +470,26 @@ fn session_history(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Resul
         .as_deref()
         == Some(session_id);
     if is_active {
-        let session = runtime
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(session) = session {
-            let guard = session.lock().unwrap_or_else(|error| error.into_inner());
-            let stats = guard.agent.context_stats();
-            let messages = guard.agent.messages();
-            return runtime.respond(
-                id,
-                json!({
-                    "sessionId": guard.id,
-                    "messages": messages,
-                    "messageCount": messages.len(),
-                    "usage": guard.agent.usage(),
-                    "context": {
-                        "contextWindow": stats.context_window,
-                        "effectiveTokens": stats.effective_tokens(),
-                        "utilizationPct": stats.utilization_pct(),
-                    },
-                }),
-            );
-        }
+        let Some(session) = require_active_session_idle(runtime, &id, session_id)? else {
+            return Ok(());
+        };
+        let guard = session.lock().unwrap_or_else(|error| error.into_inner());
+        let stats = guard.agent.context_stats();
+        let messages = guard.agent.messages();
+        return runtime.respond(
+            id,
+            json!({
+                "sessionId": guard.id,
+                "messages": messages,
+                "messageCount": messages.len(),
+                "usage": guard.agent.usage(),
+                "context": {
+                    "contextWindow": stats.context_window,
+                    "effectiveTokens": stats.effective_tokens(),
+                    "utilizationPct": stats.utilization_pct(),
+                },
+            }),
+        );
     }
     match Session::load_by_id(&runtime.cwd, session_id)? {
         Some((loaded, messages)) => runtime.respond(
@@ -544,7 +546,7 @@ fn update_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result
             "sessionId": guard.id,
             "provider": guard.config.provider,
             "model": guard.config.model,
-            "approvalMode": guard.config.approval.to_string(),
+            "approvalMode": guard.agent.approval_mode().to_string(),
             "contextWindow": context_window,
         }),
     )
@@ -566,33 +568,30 @@ fn compact_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Resul
 
     let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
     let mut ui = DiscardUi;
-    match guard.agent.compact(focus, &mut ui)? {
-        Some(report) => {
-            if let Err(error) = guard.session.append_compaction(guard.agent.messages()) {
-                let _ = runtime.event(
-                    "event",
-                    json!({
-                        "sessionId": guard.id,
-                        "type": "notice",
-                        "payload": {"message": format!("warning: session not saved: {error}")},
-                    }),
-                );
-            } else {
-                guard.persisted = guard.agent.messages().len();
-            }
-            runtime.respond(
-                id,
-                json!({
-                    "compacted": true,
-                    "beforeMessages": report.before_messages,
-                    "afterMessages": report.after_messages,
-                    "beforeTokens": report.before_tokens,
-                    "afterTokens": report.after_tokens,
-                    "prunedToolResults": report.pruned_tool_results,
-                    "usedLlmSummary": report.used_llm_summary,
-                }),
-            )
-        }
+    let report = guard.agent.compact(focus, &mut ui)?;
+    if let Err(error) = guard.persist(report.is_some()) {
+        let _ = runtime.event(
+            "event",
+            json!({
+                "sessionId": guard.id,
+                "type": "notice",
+                "payload": {"message": format!("warning: session not saved: {error}")},
+            }),
+        );
+    }
+    match report {
+        Some(report) => runtime.respond(
+            id,
+            json!({
+                "compacted": true,
+                "beforeMessages": report.before_messages,
+                "afterMessages": report.after_messages,
+                "beforeTokens": report.before_tokens,
+                "afterTokens": report.after_tokens,
+                "prunedToolResults": report.pruned_tool_results,
+                "usedLlmSummary": report.used_llm_summary,
+            }),
+        ),
         None => runtime.respond(id, json!({"compacted": false})),
     }
 }
@@ -664,7 +663,8 @@ fn start_turn(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()>
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let session = {
         let slot = runtime
             .session
             .lock()
@@ -678,9 +678,9 @@ fn start_turn(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()>
         {
             return runtime.fail(id, -32004, "Session was not found.");
         }
-        if slot.is_none() {
+        let Some(session) = slot.as_ref() else {
             return runtime.fail(id, -32004, "Session was not found.");
-        }
+        };
         let mut active_turn = runtime
             .active_turn
             .lock()
@@ -688,16 +688,12 @@ fn start_turn(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()>
         if active_turn.is_some() {
             return runtime.fail(id, -32005, "A turn is already running.");
         }
-        *active_turn = Some(turn_id.clone());
-        if let Some(cancel) = runtime
-            .cancel
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-        {
-            cancel.store(false, Ordering::SeqCst);
-        }
-    }
+        *active_turn = Some(ActiveTurn {
+            id: turn_id.clone(),
+            cancel: Arc::clone(&cancel),
+        });
+        Arc::clone(session)
+    };
     runtime.respond(
         id,
         json!({
@@ -708,62 +704,53 @@ fn start_turn(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()>
     )?;
     let runtime = Arc::clone(runtime);
     thread::spawn(move || {
-        let session = runtime
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .cloned();
-        let Some(session) = session else { return };
         let (result, context_window) = {
             let mut session = session.lock().unwrap_or_else(|error| error.into_inner());
-            if session.id != session_id {
-                return;
-            }
-            if let Some(next_model) = model_override.as_deref()
-                && next_model != session.agent.model()
-            {
-                session.config.model = next_model.to_string();
-                let window = session.config.effective_context_window();
+            let model_override = model_override.filter(|model| model != session.agent.model());
+            if let Some(next_model) = model_override.as_deref() {
+                let mut turn_config = session.config.clone();
+                turn_config.model = next_model.to_string();
                 session.agent.set_model(next_model);
-                session.agent.set_context_window(window);
+                session
+                    .agent
+                    .set_context_window(turn_config.effective_context_window());
             }
-            let start = session.agent.messages().len();
             let mut ui = RpcUi {
                 runtime: Arc::clone(&runtime),
                 session_id: session_id.clone(),
                 turn_id: turn_id.clone(),
+                cancel: Arc::clone(&cancel),
                 next_tool_call: 0,
                 active_tool_call_id: None,
             };
-            let result = session.agent.run_turn(&input, &mut ui);
-            if let Ok(report) = &result {
-                let persistence = if report.compacted {
-                    session.session.append_compaction(session.agent.messages())
-                } else {
-                    session
-                        .session
-                        .append_all(&session.agent.messages()[start..])
-                };
-                match persistence {
-                    Ok(()) => session.persisted = session.agent.messages().len(),
-                    Err(error) => {
-                        ui.on_notice(&format!("warning: session not saved: {error}"));
-                    }
-                }
-            }
+            let result = session
+                .agent
+                .run_turn_with_cancel(&input, &mut ui, Arc::clone(&cancel));
             let context_window = session.agent.context_stats().context_window;
+            if model_override.is_some() {
+                let model = session.config.model.clone();
+                let window = session.config.effective_context_window();
+                session.agent.set_model(model);
+                session.agent.set_context_window(window);
+            }
+            if let Ok(report) = &result
+                && let Err(error) = session.persist(report.compacted)
+            {
+                ui.on_notice(&format!("warning: session not saved: {error}"));
+            }
             (result, context_window)
         };
+        let mut active_turn = runtime
+            .active_turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !active_turn
+            .as_ref()
+            .is_some_and(|turn| Arc::ptr_eq(&turn.cancel, &cancel))
         {
-            let mut active_turn = runtime
-                .active_turn
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if active_turn.as_deref() == Some(turn_id.as_str()) {
-                *active_turn = None;
-            }
+            return;
         }
+        *active_turn = None;
         match result {
             Ok(report) => {
                 let _ = runtime.event(
@@ -824,23 +811,7 @@ fn interrupt_turn(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result
     {
         return runtime.fail(id, -32004, "Session was not found.");
     }
-    let matches_active = {
-        let active_turn = runtime
-            .active_turn
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        turn_id.is_none_or(|turn_id| active_turn.as_deref() == Some(turn_id))
-    };
-    if matches_active
-        && let Some(cancel) = runtime
-            .cancel
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-    {
-        cancel.store(true, Ordering::SeqCst);
-        cancel_pending_approvals(runtime);
-    }
+    interrupt_active(runtime, turn_id);
     runtime.respond(id, json!({}))
 }
 
@@ -886,17 +857,19 @@ fn stop_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<(
     {
         return runtime.fail(id, -32004, "Session was not found.");
     }
-    interrupt_active(runtime);
-    *runtime
+    interrupt_active(runtime, None);
+    let session = runtime
         .session
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    // Let an already-running worker finish using this transcript before a
+    // subsequent session can resume the same file.
+    if let Some(session) = session {
+        drop(session.lock().unwrap_or_else(|error| error.into_inner()));
+    }
     *runtime
         .session_id
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
-    *runtime
-        .cancel
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = None;
     *runtime
@@ -906,7 +879,7 @@ fn stop_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<(
     runtime.respond(id, json!({}))
 }
 
-fn cancel_pending_approvals(runtime: &Arc<RpcRuntime>) {
+fn cancel_pending_approvals(runtime: &RpcRuntime) {
     let pending: Vec<Sender<ApprovalDecision>> = runtime
         .approvals
         .lock()
@@ -919,16 +892,18 @@ fn cancel_pending_approvals(runtime: &Arc<RpcRuntime>) {
     }
 }
 
-fn interrupt_active(runtime: &Arc<RpcRuntime>) {
-    if let Some(cancel) = runtime
-        .cancel
+fn interrupt_active(runtime: &RpcRuntime, turn_id: Option<&str>) {
+    let active_turn = runtime
+        .active_turn
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(turn) = active_turn
         .as_ref()
+        .filter(|turn| turn_id.is_none_or(|id| id == turn.id))
     {
-        cancel.store(true, Ordering::SeqCst);
+        turn.cancel.store(true, Ordering::SeqCst);
+        cancel_pending_approvals(runtime);
     }
-    cancel_pending_approvals(runtime);
 }
 
 fn session_summary_json(summary: &SessionSummary) -> Value {

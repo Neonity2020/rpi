@@ -62,6 +62,10 @@ impl RpcProcess {
         if !self.pending.is_empty() {
             return self.pending.remove(0);
         }
+        self.read_wire()
+    }
+
+    fn read_wire(&mut self) -> Value {
         let mut line = String::new();
         self.stdout.read_line(&mut line).expect("read rpc output");
         assert!(!line.is_empty(), "rpc process closed stdout");
@@ -71,14 +75,20 @@ impl RpcProcess {
     fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         loop {
-            if let Some(index) = self.pending.iter().position(|message| message["id"] == id) {
-                return self.pending.remove(index);
-            }
-            let response = self.read();
+            let response = self.read_wire();
             if response["id"] == id {
                 return response;
             }
             self.pending.push(response);
+        }
+    }
+
+    fn finish_turn(&mut self) -> Value {
+        loop {
+            let event = self.read();
+            if event["params"]["type"] == "turn.completed" {
+                return event["params"]["payload"].clone();
+            }
         }
     }
 
@@ -272,7 +282,7 @@ fn rpc_interrupts_pending_tool_approval_without_deadlock() {
     rpc.request(
         3,
         "turn/start",
-        json!({"sessionId": session_id, "turnId": "turn-int", "input": "write blocked"}),
+        json!({"sessionId": session_id, "turnId": "turn-int", "input": "write blocked", "model": "gpt-4.1"}),
     );
 
     let completed_state;
@@ -281,8 +291,10 @@ fn rpc_interrupts_pending_tool_approval_without_deadlock() {
         let params = &event["params"];
         match params["type"].as_str().unwrap_or_default() {
             "tool.approvalRequested" => {
+                let history = rpc.request(4, "session/history", json!({"sessionId": session_id}));
+                assert_eq!(history["error"]["code"], -32005);
                 let interrupted = rpc.request(
-                    4,
+                    5,
                     "turn/interrupt",
                     json!({"sessionId": session_id, "turnId": "turn-int"}),
                 );
@@ -297,7 +309,10 @@ fn rpc_interrupts_pending_tool_approval_without_deadlock() {
     }
     assert_eq!(completed_state.as_deref(), Some("interrupted"));
     assert!(!cwd.path().join("blocked.txt").exists());
-    rpc.request(5, "session/stop", json!({"sessionId": session_id}));
+    let updated = rpc.request(6, "session/update", json!({"sessionId": session_id}));
+    assert_eq!(updated["result"]["model"], "test-model");
+    assert_eq!(updated["result"]["contextWindow"], 128_000);
+    rpc.request(7, "session/stop", json!({"sessionId": session_id}));
     rpc.stop();
     provider.join().expect("mock provider thread");
 }
@@ -306,7 +321,11 @@ fn rpc_interrupts_pending_tool_approval_without_deadlock() {
 fn rpc_applies_system_instructions_model_override_and_survives_invalid_session_start() {
     let home = TempWorkspace::new("rpc-override-home");
     let cwd = TempWorkspace::new("rpc-override-cwd");
-    let (base_url, captured, provider) = mock_openai_server_with_capture(vec![text_response("ok")]);
+    let (base_url, captured, provider) = mock_openai_server_with_capture(vec![
+        text_response("ok"),
+        text_response(""),
+        text_response("ok again"),
+    ]);
     let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
 
     let invalid = rpc.request(1, "session/start", json!({"approvalMode": "bogus"}));
@@ -332,17 +351,32 @@ fn rpc_applies_system_instructions_model_override_and_survives_invalid_session_s
         }),
     );
 
-    loop {
-        let event = rpc.read();
-        if event["params"]["type"] == "turn.completed" {
-            assert_eq!(event["params"]["payload"]["state"], "completed");
-            break;
-        }
-    }
+    let overridden = rpc.finish_turn();
+    assert_eq!(overridden["state"], "completed");
+    assert_eq!(overridden["contextWindow"], 1_000_000);
+    let updated = rpc.request(5, "session/update", json!({"sessionId": session_id}));
+    assert_eq!(updated["result"]["model"], "test-model");
+    assert_eq!(updated["result"]["contextWindow"], 128_000);
+    rpc.request(
+        6,
+        "turn/start",
+        json!({"sessionId": session_id, "input": "failed override", "model": "gpt-5"}),
+    );
+    assert_eq!(rpc.finish_turn()["state"], "failed");
+    rpc.request(
+        7,
+        "turn/start",
+        json!({"sessionId": session_id, "input": "follow-up"}),
+    );
+    let normal = rpc.finish_turn();
+    assert_eq!(normal["state"], "completed");
+    assert_eq!(normal["contextWindow"], 128_000);
 
     let requests = captured.lock().expect("lock captured requests");
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 3);
     assert_eq!(requests[0]["model"], "gpt-4.1-mini");
+    assert_eq!(requests[1]["model"], "gpt-5");
+    assert_eq!(requests[2]["model"], "test-model");
     let system_message = requests[0]["messages"][0]["content"]
         .as_str()
         .unwrap_or_default();
@@ -351,9 +385,73 @@ fn rpc_applies_system_instructions_model_override_and_survives_invalid_session_s
         "expected systemInstructions in system prompt: {system_message}"
     );
 
-    rpc.request(5, "session/stop", json!({"sessionId": session_id}));
+    rpc.request(8, "session/stop", json!({"sessionId": session_id}));
     rpc.stop();
     provider.join().expect("mock provider thread");
+}
+
+#[test]
+fn rpc_provider_switch_preserves_session_approval() {
+    let home = TempWorkspace::new("rpc-provider-switch-home");
+    let cwd = TempWorkspace::new("rpc-provider-switch-cwd");
+    let (base_url, provider) = mock_openai_server(Vec::new());
+    let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
+    let started = rpc.request(1, "session/start", json!({"approvalMode": "read-only"}));
+    let session_id = &started["result"]["sessionId"];
+
+    for (id, provider_name) in [(2, "deepseek"), (3, "openai")] {
+        let updated = rpc.request(
+            id,
+            "session/update",
+            json!({"sessionId": session_id, "provider": provider_name}),
+        );
+        assert_eq!(updated["result"]["provider"], provider_name);
+        assert_eq!(updated["result"]["approvalMode"], "read-only");
+    }
+    rpc.stop();
+    provider.join().unwrap();
+}
+
+#[test]
+fn rpc_next_turn_recovers_history_after_a_save_failure() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let home = TempWorkspace::new("rpc-save-retry-home");
+    let cwd = TempWorkspace::new("rpc-save-retry-cwd");
+    let (base_url, provider) =
+        mock_openai_server(vec![text_response("first"), text_response("second")]);
+    let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
+    let started = rpc.request(1, "session/start", json!({}));
+    let session_id = &started["result"]["sessionId"];
+    let listed = rpc.request(2, "session/list", json!({}));
+    let path = PathBuf::from(listed["result"]["sessions"][0]["path"].as_str().unwrap());
+    let backup = path.with_extension("backup");
+    fs::rename(&path, &backup).unwrap();
+    fs::create_dir(&path).unwrap();
+
+    rpc.request(
+        3,
+        "turn/start",
+        json!({"sessionId": session_id, "input": "first prompt"}),
+    );
+    assert_eq!(rpc.finish_turn()["state"], "completed");
+    fs::remove_dir(&path).unwrap();
+    fs::rename(backup, &path).unwrap();
+
+    rpc.request(
+        4,
+        "turn/start",
+        json!({"sessionId": session_id, "input": "second prompt"}),
+    );
+    assert_eq!(rpc.finish_turn()["state"], "completed");
+    let live = rpc.request(5, "session/history", json!({"sessionId": session_id}));
+    rpc.request(6, "session/stop", json!({"sessionId": session_id}));
+    let saved = rpc.request(7, "session/history", json!({"sessionId": session_id}));
+    assert_eq!(saved["result"]["messageCount"], 4);
+    assert_eq!(saved["result"]["messages"], live["result"]["messages"]);
+    rpc.stop();
+    provider.join().unwrap();
 }
 
 #[test]

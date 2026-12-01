@@ -96,6 +96,7 @@ Creates a new session or resumes an existing session from disk.
 ### `session/history`
 
 Returns the transcript messages for either the active session or any saved session on disk.
+An active session with a running turn returns error `-32005`. Retry after `turn.completed`.
 
 - **Params**: `{ "sessionId": "<id>" }`
 - **Result**:

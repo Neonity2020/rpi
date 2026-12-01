@@ -3,76 +3,80 @@ use std::path::PathBuf;
 use crate::agent::Agent;
 use crate::error::{Error, Result};
 use crate::model::Message;
-use crate::session::{Session, SessionSummary, sessions_dir};
+use crate::session::{Session, SessionPersistence, SessionSummary, sessions_dir};
 use crate::ui::{Ui, format_duration};
 
 /// Shared interactive transcript state. A draft conversation needs no file.
 pub(super) struct Conversation {
     pub cwd: PathBuf,
     pub saved: Option<Session>,
-    directory: PathBuf,
-    pub persisted: usize,
-    checkpoint: bool,
+    directory: Option<PathBuf>,
+    pub persistence: SessionPersistence,
 }
 
 impl Conversation {
     pub fn new(cwd: PathBuf, saved: Option<Session>, persisted: usize) -> Result<Self> {
-        let directory = match saved.as_ref().and_then(|session| session.path.parent()) {
-            Some(path) => path.to_path_buf(),
-            None => sessions_dir(&cwd)?,
-        };
+        sessions_dir(&cwd)?;
         Ok(Self {
             cwd,
             saved,
-            directory,
-            persisted,
-            checkpoint: false,
+            directory: None,
+            persistence: SessionPersistence::new(persisted),
         })
+    }
+
+    pub fn in_session_directory(session: &Session, persisted: usize) -> Self {
+        let directory = if session.uses_workspace_storage() {
+            None
+        } else {
+            session.path.parent().map(|path| path.to_path_buf())
+        };
+        Self {
+            cwd: session.cwd.clone(),
+            saved: Some(session.clone()),
+            directory,
+            persistence: SessionPersistence::new(persisted),
+        }
     }
 
     pub fn clear(&mut self) {
         self.saved = None;
-        self.persisted = 0;
-        self.checkpoint = false;
+        self.persistence = SessionPersistence::new(0);
     }
 
     pub fn resume(&mut self, session: Session, count: usize) {
         self.saved = Some(session);
-        self.persisted = count;
-        self.checkpoint = false;
+        self.persistence = SessionPersistence::new(count);
     }
 
     pub fn load(&self, id: &str) -> Result<Option<(Session, Vec<Message>)>> {
-        Session::load_by_id_in(&self.directory, &self.cwd, id)
+        match &self.directory {
+            Some(directory) => Session::load_by_id_in(directory, &self.cwd, id),
+            None => Session::load_by_id(&self.cwd, id),
+        }
     }
 
     pub fn recent(&self, limit: usize) -> Result<Vec<SessionSummary>> {
-        Session::list_recent_in(&self.directory, Some(limit))
+        match &self.directory {
+            Some(directory) => Session::list_recent_in(directory, Some(limit)),
+            None => Session::list_recent(&self.cwd, limit),
+        }
     }
 
     pub fn ensure_saved(&mut self, model: &str) -> Result<&Session> {
         if self.saved.is_none() {
-            self.saved = Some(Session::create_in(&self.directory, &self.cwd, model)?);
+            self.saved = Some(match &self.directory {
+                Some(directory) => Session::create_in(directory, &self.cwd, model)?,
+                None => Session::create(&self.cwd, model)?,
+            });
         }
         Ok(self.saved.as_ref().expect("session initialized"))
     }
 
     pub fn persist(&mut self, agent: &Agent, compacted: bool) -> Result<()> {
-        self.checkpoint |= compacted;
         self.ensure_saved(agent.model())?;
         let session = self.saved.as_ref().expect("session initialized");
-        let messages = agent.messages();
-        if self.checkpoint {
-            session.append_compaction(messages)?;
-            self.persisted = messages.len();
-            self.checkpoint = false;
-        } else {
-            for message in &messages[self.persisted..] {
-                session.append(message)?;
-                self.persisted += 1;
-            }
-        }
-        Ok(())
+        self.persistence.save(session, agent.messages(), compacted)
     }
 }
 

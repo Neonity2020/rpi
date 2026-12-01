@@ -240,7 +240,7 @@ EXAMPLES:
     rpi -p \"summarise the failing test in src/lib.rs\"
 
 SESSIONS:
-    Transcripts are appended to ~/.rpi/sessions/<cwd-slug>/<timestamp>.jsonl.
+    Transcripts are appended to ~/.rpi/sessions/<cwd-slug>_<path-hash>/<timestamp>.jsonl.
     Inside the REPL: /help, /model, /approval, /undo, /tools, /session,
     /sessions, /resume, /usage, /context, /compact, /conventions, /system,
     /config, /clear, /exit.

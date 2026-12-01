@@ -230,6 +230,25 @@ fn cancel_flag_is_cleared_at_the_start_of_each_turn() {
 }
 
 #[test]
+fn submitted_turn_preserves_cancellation_received_before_execution() {
+    let ws = temp_workspace("agent-cancel-before-start");
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ContentBlock::text("ok")]]));
+    let mut agent = Agent::new(
+        provider,
+        ToolRegistry::builtin(false),
+        settings(),
+        ToolContext::new(ws.path(), false),
+    );
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let result = agent.run_turn_with_cancel("cancelled prompt", &mut QuietUi, cancel);
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(agent.messages().is_empty());
+
+    let report = agent.run_turn("next prompt", &mut QuietUi).unwrap();
+    assert_eq!(report.text, "ok");
+}
+
+#[test]
 fn empty_prompt_is_rejected_before_any_request() {
     let ws = temp_workspace("agent-empty");
     let provider = ScriptedProvider::new(vec![]);

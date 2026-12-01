@@ -6,7 +6,7 @@ A small, readable AI coding agent for the terminal, written from scratch in Rust
 $ rpi --repl
 rpi 0.2.0 — gpt-4o-mini via openai
 cwd /Users/me/project   tools read, write, edit, ls, grep, find, bash
-session /Users/me/.rpi/sessions/Users-me-project/1796040835575.jsonl
+session /Users/me/.rpi/sessions/Users-me-project_2a54bd67e49ec8a1/1796040835575.jsonl
 type /help for commands, Ctrl+D to exit
 
 rpi> why is the parser test failing?
@@ -27,7 +27,7 @@ See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals o
 - **Project conventions loading**: automatically discovers `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` from `~/.rpi/` and the repository root down to `cwd` (with per-file/total caps and `--no-conventions` opt-out).
 - **Context governance**: ASCII + CJK-aware token budgeting, automatic Tier-1 pruning of stale tool outputs and Tier-2 conversation compaction before overflowing the model's context window, plus manual `/context` and `/compact`.
 - **Built-in coding tools**: `read`, `write`, `edit`, `ls`, `grep`, `find`, and `bash`, with argument validation, panic containment, and Unix process-group reaping on timeout or `Ctrl+C`.
-- **Resumable transcripts**: every message, tool call/result, and compaction checkpoint is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be listed or resumed with `--resume`, `--session <ID>`, `/sessions`, and `/resume`.
+- **Resumable transcripts**: every message, tool call/result, and compaction checkpoint is appended to `~/.rpi/sessions/<cwd-slug>_<path-hash>/<unix-millis>.jsonl` and can be listed or resumed with `--resume`, `--session <ID>`, `/sessions`, and `/resume`. Older transcripts remain available when their recorded working directory matches the current workspace.
 - **Interactive, scriptable & embeddable**: full-screen TUI, streaming REPL, one-shot mode (stdout/stderr split), and JSON-RPC 2.0 stdio server (`--mode rpc`) for editors and orchestrators.
 
 ## Installation

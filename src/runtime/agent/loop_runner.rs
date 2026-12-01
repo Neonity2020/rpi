@@ -1,6 +1,7 @@
 //! Synchronous provider ↔ tool turn loop, approval gating, and context governance.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -88,6 +89,29 @@ impl Agent {
     /// where it was before the turn, so the next request never carries a
     /// dangling `tool_use` without its result.
     pub fn run_turn(&mut self, input: &str, ui: &mut dyn Ui) -> Result<TurnReport> {
+        self.reset_cancel();
+        self.run_turn_inner(input, ui)
+    }
+
+    /// Run a turn with a cancellation flag owned by the caller from submission.
+    pub(crate) fn run_turn_with_cancel(
+        &mut self,
+        input: &str,
+        ui: &mut dyn Ui,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<TurnReport> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
+        let previous = std::mem::replace(&mut self.cancel, Arc::clone(&cancel));
+        self.ctx.cancel = cancel;
+        let result = self.run_turn_inner(input, ui);
+        self.ctx.cancel = Arc::clone(&previous);
+        self.cancel = previous;
+        result
+    }
+
+    fn run_turn_inner(&mut self, input: &str, ui: &mut dyn Ui) -> Result<TurnReport> {
         if input.trim().is_empty() {
             return Err(Error::Provider("prompt is empty".to_string()));
         }
@@ -95,7 +119,6 @@ impl Agent {
         let mut pre_turn_backup: Option<Vec<Message>> = None;
         let mut compacted = false;
         let mut auto_compacted_llm = false;
-        self.cancel.store(false, Ordering::SeqCst);
         ui.on_turn_start();
         if self.cancel.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
@@ -141,6 +164,10 @@ impl Agent {
                 }
             };
             ui.on_assistant_end();
+            if self.cancel.load(Ordering::SeqCst) {
+                self.rollback_turn(pre_turn_backup, turn_start);
+                return Err(Error::Cancelled);
+            }
             self.usage.add(outcome.usage);
             if outcome.usage.input_tokens > 0 {
                 self.last_input_tokens = Some(outcome.usage.input_tokens);

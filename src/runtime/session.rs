@@ -1,7 +1,7 @@
 //! Append-only JSONL session store.
 //!
 //! One file per session, grouped by working directory under
-//! `~/.rpi/sessions/<slug>/<unix-millis>.jsonl`. Every line is independently
+//! `~/.rpi/sessions/<slug>_<path-hash>/<unix-millis>.jsonl`. Every line is independently
 //! parseable, so a crashed or hand-edited transcript degrades to "that line is
 //! skipped" instead of an unloadable session.
 //!
@@ -11,8 +11,8 @@
 //! {"type":"message","ts":…,"message":{"role":"user","blocks":[…]}}
 //! ```
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::home_dir;
+use crate::diff::fnv1a_64;
 use crate::error::{Error, Result};
 use crate::model::Message;
 
@@ -33,6 +34,8 @@ struct Header {
     version: u32,
     id: String,
     cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd_bytes: Option<Vec<u8>>,
     created: u64,
     model: String,
 }
@@ -73,7 +76,55 @@ pub struct SessionSummary {
     pub preview: String,
 }
 
+/// Progress of an in-memory transcript relative to its on-disk copy.
+pub(crate) struct SessionPersistence {
+    pub(crate) persisted: usize,
+    checkpoint: bool,
+}
+
+impl SessionPersistence {
+    pub(crate) fn new(persisted: usize) -> Self {
+        Self {
+            persisted,
+            checkpoint: false,
+        }
+    }
+
+    pub(crate) fn save(
+        &mut self,
+        session: &Session,
+        messages: &[Message],
+        compacted: bool,
+    ) -> Result<()> {
+        self.checkpoint |= compacted;
+        if self.checkpoint {
+            session.append_compaction(messages)?;
+            self.persisted = messages.len();
+            self.checkpoint = false;
+        } else {
+            for message in &messages[self.persisted..] {
+                if let Err(error) = session.append(message) {
+                    // A failed append can leave a partial record. A new snapshot
+                    // supersedes it and any messages written before the failure.
+                    self.checkpoint = true;
+                    return Err(error);
+                }
+                self.persisted += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Session {
+    pub(crate) fn uses_workspace_storage(&self) -> bool {
+        self.path
+            .parent()
+            .and_then(Path::parent)
+            .zip(sessions_root().ok())
+            .is_some_and(|(parent, root)| parent == root)
+    }
+
     /// Create a new session file under the per-working-directory session root.
     pub fn create(cwd: &Path, model: &str) -> Result<Session> {
         let dir = sessions_dir(cwd)?;
@@ -110,11 +161,16 @@ impl Session {
                     )));
                 }
             };
+            let canonical = canonical_cwd(&cwd);
+            let display_cwd = canonical.to_string_lossy();
             let header = Header {
                 kind: "header".into(),
                 version: SESSION_VERSION,
                 id: id.clone(),
-                cwd: cwd.display().to_string(),
+                cwd_bytes: display_cwd
+                    .contains('\u{fffd}')
+                    .then(|| canonical.as_os_str().as_encoded_bytes().to_vec()),
+                cwd: display_cwd.into_owned(),
                 created: now,
                 model: model.to_string(),
             };
@@ -146,13 +202,13 @@ impl Session {
             messages,
         };
         let line = serde_json::to_string(&record)?;
-        self.append_line(&line)
+        // Keep checkpoints parseable even after a torn write at the end of the file.
+        self.append_line(&format!("\n{line}"))
     }
 
     fn append_line(&self, line: &str) -> Result<()> {
         let mut file = OpenOptions::new()
             .append(true)
-            .create(true)
             .open(&self.path)
             .map_err(|e| Error::Session(format!("cannot open {}: {e}", self.path.display())))?;
         file.write_all(format!("{line}\n").as_bytes())
@@ -172,20 +228,25 @@ impl Session {
 
     /// Read every parseable message back.
     pub fn messages(&self) -> Result<Vec<Message>> {
-        let text = fs::read_to_string(&self.path)
-            .map_err(|e| Error::Session(format!("cannot read {}: {e}", self.path.display())))?;
+        let text = read_transcript(&self.path)?;
         Ok(parse_messages(&text))
     }
 
     /// Load the most recent non-empty session for `cwd`, if one exists.
     pub fn load_latest(cwd: &Path) -> Result<Option<(Session, Vec<Message>)>> {
-        let dir = sessions_dir(cwd)?;
-        Session::load_latest_in(&dir, cwd)
+        Self::load_latest_from(workspace_candidates(&sessions_root()?, cwd), cwd)
     }
 
     /// Load the most recent non-empty session in an explicit directory.
     pub fn load_latest_in(dir: &Path, cwd: &Path) -> Result<Option<(Session, Vec<Message>)>> {
-        for (_, id, path) in session_candidates(dir) {
+        Self::load_latest_from(session_candidates(dir), cwd)
+    }
+
+    fn load_latest_from(
+        candidates: Vec<SessionCandidate>,
+        cwd: &Path,
+    ) -> Result<Option<(Session, Vec<Message>)>> {
+        for (_, id, path) in candidates {
             let session = Session {
                 id,
                 path,
@@ -201,14 +262,18 @@ impl Session {
 
     /// List sessions for `cwd`, newest first.
     pub fn list(cwd: &Path) -> Result<Vec<SessionSummary>> {
-        let dir = sessions_dir(cwd)?;
-        Session::list_in(&dir)
+        Ok(Self::list_from(
+            workspace_candidates(&sessions_root()?, cwd),
+            None,
+        ))
     }
 
     /// List up to `limit` newest sessions for `cwd`.
     pub fn list_recent(cwd: &Path, limit: usize) -> Result<Vec<SessionSummary>> {
-        let dir = sessions_dir(cwd)?;
-        Session::list_recent_in(&dir, Some(limit))
+        Ok(Self::list_from(
+            workspace_candidates(&sessions_root()?, cwd),
+            Some(limit),
+        ))
     }
 
     /// List sessions inside an explicit directory, newest first.
@@ -218,17 +283,18 @@ impl Session {
 
     /// List up to `limit` newest sessions inside an explicit directory without parsing older files.
     pub fn list_recent_in(dir: &Path, limit: Option<usize>) -> Result<Vec<SessionSummary>> {
-        if limit == Some(0) {
-            return Ok(Vec::new());
-        }
+        Ok(Self::list_from(session_candidates(dir), limit))
+    }
+
+    fn list_from(candidates: Vec<SessionCandidate>, limit: Option<usize>) -> Vec<SessionSummary> {
         let mut items = Vec::new();
-        for (key, id, path) in session_candidates(dir) {
+        for (key, id, path) in candidates {
             if let Some(max) = limit
                 && items.len() >= max
             {
                 break;
             }
-            let Ok(text) = fs::read_to_string(&path) else {
+            let Ok(text) = read_transcript(&path) else {
                 continue;
             };
             let (created, model) = parse_header_meta(&text, key.0 as u64);
@@ -243,13 +309,12 @@ impl Session {
                 preview,
             });
         }
-        Ok(items)
+        items
     }
 
     /// Load a session for `cwd` by exact id or unique prefix.
     pub fn load_by_id(cwd: &Path, id: &str) -> Result<Option<(Session, Vec<Message>)>> {
-        let dir = sessions_dir(cwd)?;
-        Session::load_by_id_in(&dir, cwd, id)
+        Self::load_by_id_from(workspace_candidates(&sessions_root()?, cwd), cwd, id)
     }
 
     /// Load a session from an explicit directory by exact id or unique prefix.
@@ -258,24 +323,20 @@ impl Session {
         cwd: &Path,
         id: &str,
     ) -> Result<Option<(Session, Vec<Message>)>> {
+        Self::load_by_id_from(session_candidates(dir), cwd, id)
+    }
+
+    fn load_by_id_from(
+        candidates: Vec<SessionCandidate>,
+        cwd: &Path,
+        id: &str,
+    ) -> Result<Option<(Session, Vec<Message>)>> {
         let query = id.trim();
         if query.is_empty() {
             return Err(Error::Session("session id must not be empty".to_string()));
         }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(None);
-        };
         let mut prefix_matches: Vec<(String, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
+        for (_, stem, path) in candidates {
             if stem == query {
                 let session = Session {
                     id: stem,
@@ -311,6 +372,21 @@ impl Session {
             }
         }
     }
+}
+
+fn read_transcript(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)
+        .map_err(|e| Error::Session(format!("cannot read {}: {e}", path.display())))?;
+    Ok(String::from_utf8(bytes).unwrap_or_else(|error| {
+        let mut text = String::new();
+        for line in error.as_bytes().split(|byte| *byte == b'\n') {
+            if let Ok(line) = std::str::from_utf8(line) {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        text
+    }))
 }
 
 fn parse_header_meta(text: &str, fallback_created: u64) -> (u64, String) {
@@ -382,10 +458,23 @@ pub fn parse_messages(text: &str) -> Vec<Message> {
 
 /// Directory holding sessions for one working directory.
 pub fn sessions_dir(cwd: &Path) -> Result<PathBuf> {
+    Ok(sessions_root()?.join(workspace_directory(&canonical_cwd(cwd))))
+}
+
+fn sessions_root() -> Result<PathBuf> {
     let home = home_dir().ok_or_else(|| {
         Error::Session("cannot locate home directory (set HOME or USERPROFILE)".to_string())
     })?;
-    Ok(home.join(".rpi").join("sessions").join(slug(cwd)))
+    Ok(home.join(".rpi").join("sessions"))
+}
+
+fn canonical_cwd(cwd: &Path) -> PathBuf {
+    fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
+
+fn workspace_directory(cwd: &Path) -> String {
+    let hash = fnv1a_64(cwd.as_os_str().as_encoded_bytes());
+    format!("{}_{hash:016x}", slug(cwd))
 }
 
 /// Stable, filesystem-safe directory name for a working directory.
@@ -413,11 +502,47 @@ pub fn slug(cwd: &Path) -> String {
     }
 }
 
-fn session_candidates(dir: &Path) -> Vec<((u128, u64), String, PathBuf)> {
+type SessionCandidate = ((u128, u64), String, PathBuf);
+
+fn workspace_candidates(root: &Path, cwd: &Path) -> Vec<SessionCandidate> {
+    let canonical = canonical_cwd(cwd);
+    let mut candidates = session_candidates(&root.join(workspace_directory(&canonical)));
+    // Older releases used a lossy slug. Verify ownership before accepting any
+    // record, including candidates from the new directory if a hash collides.
+    let legacy = slug(cwd);
+    let canonical_legacy = slug(&canonical);
+    candidates.extend(session_candidates(&root.join(&legacy)));
+    if legacy != canonical_legacy {
+        candidates.extend(session_candidates(&root.join(canonical_legacy)));
+    }
+    candidates.retain(|(_, _, path)| belongs_to_workspace(path, &canonical));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    candidates
+}
+
+fn belongs_to_workspace(path: &Path, canonical: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut line = String::new();
+    if BufReader::new(file).read_line(&mut line).is_err() {
+        return false;
+    }
+    let Ok(header) = serde_json::from_str::<Header>(&line) else {
+        return false;
+    };
+    header.kind == "header"
+        && match header.cwd_bytes {
+            Some(bytes) => bytes == canonical.as_os_str().as_encoded_bytes(),
+            None => !header.cwd.contains('\u{fffd}') && Path::new(&header.cwd) == canonical,
+        }
+}
+
+fn session_candidates(dir: &Path) -> Vec<SessionCandidate> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut candidates: Vec<((u128, u64), String, PathBuf)> = Vec::new();
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -468,6 +593,83 @@ mod tests {
         assert!(!first.contains('/'), "{first}");
         assert!(!first.contains(' '), "{first}");
         assert_eq!(first, slug(Path::new("/Users/me/My Projects/rpi")));
+    }
+
+    #[test]
+    fn workspace_lookup_keeps_matching_legacy_history_and_ignores_other_projects() {
+        let root =
+            std::env::temp_dir().join(format!("rpi-session-ownership-{}", std::process::id()));
+        let cwd = root.join("工作区");
+        let other = root.join("项目");
+        let storage = root.join("sessions");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let cwd = canonical_cwd(&cwd);
+        let other = canonical_cwd(&other);
+        assert_eq!(slug(&cwd), slug(&other));
+        let workspace = workspace_directory(&cwd);
+        assert_ne!(workspace, workspace_directory(&other));
+
+        let legacy_dir = storage.join(slug(&cwd));
+        let legacy = Session::create_in(&legacy_dir, &cwd, "old-model").unwrap();
+        legacy
+            .append(&Message::user("previous conversation"))
+            .unwrap();
+        let other = Session::create_in(&legacy_dir, &other, "other-model").unwrap();
+        other.append(&Message::user("other conversation")).unwrap();
+        let current_dir = storage.join(workspace);
+        let current = Session::create_in(&current_dir, &cwd, "new-model").unwrap();
+        let current_path = current_dir.join("1.jsonl");
+        fs::rename(current.path, &current_path).unwrap();
+
+        let candidates = || workspace_candidates(&storage, &cwd);
+        let listed = Session::list_from(candidates(), None);
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|entry| entry.path == current_path));
+        let (latest, _) = Session::load_latest_from(candidates(), &cwd)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.path, legacy.path);
+        let (loaded, _) = Session::load_by_id_from(candidates(), &cwd, &legacy.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.path, legacy.path);
+        assert!(
+            Session::load_by_id_from(candidates(), &cwd, &other.id)
+                .unwrap()
+                .is_none()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_checkpoint_is_retried_after_a_torn_record() {
+        let dir = std::env::temp_dir().join(format!("rpi-session-retry-{}", std::process::id()));
+        let session = Session::create_in(&dir, &dir, "model").unwrap();
+        session.append(&Message::user("before compaction")).unwrap();
+        let backup = session.path.with_extension("backup");
+        fs::rename(&session.path, &backup).unwrap();
+        let mut persistence = SessionPersistence::new(1);
+        let mut messages = vec![Message::user("summary")];
+        assert!(persistence.save(&session, &messages, true).is_err());
+
+        fs::rename(backup, &session.path).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&session.path)
+            .unwrap()
+            .write_all(b"{\"incomplete\":\"\xe4")
+            .unwrap();
+        messages.push(Message::user("next prompt"));
+        persistence.save(&session, &messages, false).unwrap();
+        let loaded = session.messages().unwrap();
+        assert_eq!(
+            loaded.iter().map(Message::text).collect::<Vec<_>>(),
+            ["summary", "next prompt"]
+        );
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

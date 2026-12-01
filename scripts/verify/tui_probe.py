@@ -122,9 +122,10 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
     finally:
         session.close()
 
-    # An empty legacy transcript must not shadow the populated conversation.
+    # A newer empty transcript must not shadow the populated conversation.
     empty = Path(paths[0]).with_name("9999999999999.jsonl")
-    empty.write_text('{"type":"header","model":"mock"}\n')
+    header = Path(paths[0]).read_text(encoding="utf-8").splitlines()[0]
+    empty.write_text(header + "\n", encoding="utf-8")
     resumed = Session(binary, str(work), str(home), base_url, "--resume")
     try:
         expect(resumed, MOCK_ANSWER)

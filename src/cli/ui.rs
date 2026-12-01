@@ -17,7 +17,7 @@ pub(super) const MODEL_USAGE: &str =
 
 /// What the agent reports while working.
 pub trait Ui {
-    /// A turn or explicit compaction is starting after cancellation was reset.
+    /// A turn or explicit compaction is starting.
     fn on_turn_start(&mut self) {}
 
     /// Incremental assistant text.

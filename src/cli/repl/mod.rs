@@ -41,11 +41,10 @@ pub fn run(
     config: &Config,
     persisted: &mut usize,
 ) -> Result<()> {
-    let mut conversation =
-        Conversation::new(session.cwd.clone(), Some(session.clone()), *persisted)?;
+    let mut conversation = Conversation::in_session_directory(session, *persisted);
     let result = run_interactive(agent, &mut conversation, ui, config);
     *session = conversation.ensure_saved(agent.model())?.clone();
-    *persisted = conversation.persisted;
+    *persisted = conversation.persistence.persisted;
     result
 }
 
@@ -128,11 +127,10 @@ pub fn dispatch_command(
     persisted: &mut usize,
 ) -> Result<bool> {
     let mut repl_config = ReplConfig::new(config);
-    let mut conversation =
-        Conversation::new(session.cwd.clone(), Some(session.clone()), *persisted)?;
+    let mut conversation = Conversation::in_session_directory(session, *persisted);
     let result = command(text, agent, &mut conversation, ui, &mut repl_config)?;
     *session = conversation.ensure_saved(agent.model())?.clone();
-    *persisted = conversation.persisted;
+    *persisted = conversation.persistence.persisted;
     Ok(result)
 }
 
@@ -181,10 +179,10 @@ fn banner(agent: &Agent, conversation: &Conversation, ui: &mut StreamUi, config:
             style.dim(&format!("conventions {}", items.join(", ")))
         );
     }
-    if conversation.persisted > 0 {
+    if conversation.persistence.persisted > 0 {
         ui.on_notice(&format!(
             "resumed {} messages from the previous session",
-            conversation.persisted
+            conversation.persistence.persisted
         ));
     }
     ui.on_notice("type /help for commands, Ctrl+D to exit");
