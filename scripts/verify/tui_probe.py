@@ -55,6 +55,8 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
     session = Session(binary, str(work), str(home), base_url)
     try:
         expect(session, "Ready")
+        expect(session, "Write a prompt or type /")
+        expect(session, "F1 Keys")
         assert b"\x1b[?1049h" in session.out, "alternate screen was not enabled"
         session.send(b"/approval ask\r")
         expect(session, "approval mode set to ask")
@@ -105,6 +107,11 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
         offset = len(session.text())
         session.send(b"/con")
         expect(session, "/context", offset)
+        session.send(b"\x1bOP")
+        expect(session, "Shortcuts", offset)
+        expect(session, "Follow live output", offset)
+        session.send(b"\x1b[200~ignored\x1b[201~\x1b")
+        session.drain(0.3)
         session.send(b"\t\r")
         expect(session, "window:", offset)
         session.drain(0.2)
@@ -129,23 +136,33 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
 
 
 def verify_model_picker(session: Session, enter: bytes) -> None:
-    offset = len(session.text())
-    session.send(b"/model" + enter)
-    expect(session, "Select model", offset)
+    def open_picker() -> int:
+        offset = len(session.text())
+        session.send(b"/model" + enter)
+        if enter == b"\r":
+            # The picker can share cells with the transcript on the previous
+            # frame. A resize forces the terminal to receive the full title.
+            session.drain(0.3)
+            size = fcntl.ioctl(session.master, termios.TIOCGWINSZ, bytes(8))
+            rows, columns, _, _ = struct.unpack("HHHH", size)
+            fcntl.ioctl(
+                session.master, termios.TIOCSWINSZ,
+                struct.pack("HHHH", rows + 1, columns, 0, 0),
+            )
+        expect(session, "Select model", offset)
+        return offset
+
+    offset = open_picker()
     expect(session, "mock-model (current)", offset)
     session.send(b"\x1b")
     session.drain(0.3)
 
-    offset = len(session.text())
-    session.send(b"/model" + enter)
-    expect(session, "Select model", offset)
+    offset = open_picker()
     session.send(b"\x1b[B\r")
     expect(session, "switched to gpt-4o-mini", offset)
     session.drain(0.3)
 
-    offset = len(session.text())
-    session.send(b"/model" + enter)
-    expect(session, "Select model", offset)
+    offset = open_picker()
     session.send(b"\x1b[F\r")
     expect(session, "Esc Back", offset)
     session.send(b"openai custom-model\r")

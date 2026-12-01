@@ -255,6 +255,10 @@ impl Transcript {
         self.anchor = None;
     }
 
+    pub fn is_scrolled(&self) -> bool {
+        self.anchor.is_some()
+    }
+
     pub fn visible(
         &mut self,
         width: usize,

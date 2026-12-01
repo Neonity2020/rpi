@@ -65,7 +65,7 @@ pub(super) fn run(
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let initial_stats = agent.context_stats();
     let mut state = State {
-        cwd: conversation.cwd.display().to_string(),
+        cwd: display_cwd(&conversation.cwd),
         model: agent.model().to_owned(),
         mode: agent.approval_mode(),
         color,
@@ -173,6 +173,7 @@ struct State {
     history: History,
     pending: Option<PendingApproval>,
     model_picker: Option<(ModelPicker, Sender<String>)>,
+    shortcuts_scroll: Option<usize>,
     busy: bool,
     cancelling: bool,
     turn_started: Option<Instant>,
@@ -211,6 +212,7 @@ impl State {
                 self.transcript.push(Kind::Notice, &message);
             }
             Event::ModelPicker { models, reply } if !self.cancelling => {
+                self.shortcuts_scroll = None;
                 self.model_picker = Some((ModelPicker::new(models), reply));
             }
             Event::ModelPicker { .. } => {}
@@ -226,6 +228,7 @@ impl State {
                 arguments,
                 reply,
             } => {
+                self.shortcuts_scroll = None;
                 self.pending = Some(PendingApproval {
                     request,
                     arguments,
@@ -260,7 +263,7 @@ impl State {
     fn paste(&mut self, text: &str) {
         if let Some((picker, _)) = &mut self.model_picker {
             picker.paste(text);
-        } else if self.pending.is_none() {
+        } else if self.pending.is_none() && self.shortcuts_scroll.is_none() {
             self.draft.insert(&clean(text));
             self.menu_index = 0;
             self.hide_menu = false;
@@ -295,6 +298,9 @@ impl State {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
+            if self.shortcuts_scroll.take().is_some() && !self.busy {
+                return Ok(true);
+            }
             if self.busy {
                 self.cancelling = true;
                 cancel.cancel();
@@ -357,6 +363,15 @@ impl State {
             return Ok(true);
         }
 
+        if let Some(scroll) = &mut self.shortcuts_scroll {
+            match key.code {
+                KeyCode::Esc | KeyCode::F(1) => self.shortcuts_scroll = None,
+                KeyCode::Up | KeyCode::PageUp => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::PageDown => *scroll = scroll.saturating_add(1),
+                _ => {}
+            }
+            return Ok(true);
+        }
         if control && key.code == KeyCode::Char('d') && self.draft.text.is_empty() {
             return Ok(false);
         }
@@ -393,6 +408,7 @@ impl State {
             KeyCode::PageUp => self.transcript.page(false),
             KeyCode::PageDown => self.transcript.page(true),
             KeyCode::End if control => self.transcript.follow(),
+            KeyCode::F(1) => self.shortcuts_scroll = Some(0),
             KeyCode::F(2) => self.transcript.toggle_tool(),
             KeyCode::Enter
                 if control
@@ -437,6 +453,18 @@ impl State {
         }
         Ok(true)
     }
+}
+
+fn display_cwd(cwd: &std::path::Path) -> String {
+    if let Some(home) = crate::config::home_dir()
+        && let Ok(relative) = cwd.strip_prefix(home)
+    {
+        return std::path::Path::new("~")
+            .join(relative)
+            .display()
+            .to_string();
+    }
+    cwd.display().to_string()
 }
 
 #[derive(Default)]
