@@ -1,5 +1,6 @@
 //! Interactive terminal frontend. Only the UI thread reads or writes the TTY.
 
+mod markdown;
 mod model_picker;
 mod transcript;
 mod view;
@@ -62,11 +63,15 @@ pub(super) fn run(
 ) -> Result<()> {
     let tty = TerminalMode::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let initial_stats = agent.context_stats();
     let mut state = State {
         cwd: conversation.cwd.display().to_string(),
         model: agent.model().to_owned(),
         mode: agent.approval_mode(),
         color,
+        total_tokens: agent.usage().total(),
+        context_pct: initial_stats.utilization_pct(),
+        history: History::load(),
         ..State::default()
     };
     state.transcript.restore(agent.messages());
@@ -81,6 +86,7 @@ pub(super) fn run(
         })?;
     let result = (|| -> Result<()> {
         let mut redraw = true;
+        let mut last_tick = Instant::now();
         loop {
             for _ in 0..512 {
                 match receive.try_recv() {
@@ -94,6 +100,11 @@ pub(super) fn run(
                         return Err(Error::Config("terminal worker disconnected".into()));
                     }
                 }
+            }
+            if state.busy && last_tick.elapsed() >= Duration::from_millis(120) {
+                state.tick = state.tick.wrapping_add(1);
+                last_tick = Instant::now();
+                redraw = true;
             }
             if redraw {
                 terminal.draw(|frame| view::draw(frame, &mut state))?;
@@ -159,10 +170,15 @@ impl Drop for TerminalMode {
 struct State {
     transcript: Transcript,
     draft: Draft,
+    history: History,
     pending: Option<PendingApproval>,
     model_picker: Option<(ModelPicker, Sender<String>)>,
     busy: bool,
     cancelling: bool,
+    turn_started: Option<Instant>,
+    tick: usize,
+    total_tokens: u64,
+    context_pct: f64,
     last_interrupt: Option<Instant>,
     menu_index: usize,
     hide_menu: bool,
@@ -185,6 +201,7 @@ impl State {
     fn update(&mut self, event: Event) {
         match event {
             Event::Text(chunk) => self.transcript.text(&chunk),
+            Event::Thinking(chunk) => self.transcript.thinking(&chunk),
             Event::AssistantEnd => self.transcript.end_reply(),
             Event::ToolStart { name, arguments } => self.transcript.tool_start(&name, &arguments),
             Event::ToolResult { outcome, elapsed } => self
@@ -218,13 +235,21 @@ impl State {
                 });
             }
             Event::Transcript(messages) => self.transcript.restore(&messages),
-            Event::Finished { model, approval } => {
+            Event::Finished {
+                model,
+                approval,
+                total_tokens,
+                context_pct,
+            } => {
                 self.pending = None;
                 self.model_picker = None;
                 self.busy = false;
                 self.cancelling = false;
+                self.turn_started = None;
                 self.model = model;
                 self.mode = approval;
+                self.total_tokens = total_tokens;
+                self.context_pct = context_pct;
                 self.transcript.end_reply();
                 self.transcript.end_tool();
             }
@@ -343,9 +368,21 @@ impl State {
             KeyCode::Down if !matches.is_empty() => {
                 self.menu_index = (self.menu_index + 1).min(matches.len() - 1)
             }
-            KeyCode::Up | KeyCode::Down => self
-                .draft
-                .vertical(key.code == KeyCode::Down, self.draft_width.max(2)),
+            KeyCode::Up | KeyCode::Down => {
+                let down = key.code == KeyCode::Down;
+                if !self.draft.vertical(down, self.draft_width.max(2)) {
+                    let replacement = if down {
+                        self.history.next()
+                    } else {
+                        self.history.previous(&self.draft.text)
+                    };
+                    if let Some(entry) = replacement {
+                        self.draft = Draft::new(entry);
+                        self.menu_index = 0;
+                        self.hide_menu = false;
+                    }
+                }
+            }
             KeyCode::Tab if !matches.is_empty() => {
                 self.draft = Draft::new(format!(
                     "{} ",
@@ -380,12 +417,14 @@ impl State {
                     self.transcript.push(Kind::User, &text);
                     self.transcript.follow();
                 }
+                self.history.push(&text);
                 cancel.reset();
                 submit
                     .send(Job { text, is_command })
                     .map_err(|_| Error::Config("terminal worker disconnected".into()))?;
                 self.draft = Draft::default();
                 self.busy = true;
+                self.turn_started = Some(Instant::now());
                 self.menu_index = 0;
                 self.hide_menu = false;
             }
@@ -433,7 +472,7 @@ impl Draft {
             .map_or(0, |(index, _)| index)
     }
 
-    fn vertical(&mut self, down: bool, width: usize) {
+    fn vertical(&mut self, down: bool, width: usize) -> bool {
         let rows = transcript::line_ranges(&self.text, width);
         let current = rows
             .iter()
@@ -445,7 +484,7 @@ impl Draft {
             current.checked_sub(1)
         };
         let Some(row) = target.and_then(|index| rows.get(index)) else {
-            return;
+            return false;
         };
         let column = self.text[rows[current].start..self.cursor].width();
         let mut actual = 0;
@@ -457,31 +496,84 @@ impl Draft {
             }
             self.cursor += grapheme.len();
         }
+        true
+    }
+
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |index| self.cursor + index)
+    }
+
+    fn prev_word(&self) -> usize {
+        let bytes = &self.text.as_bytes()[..self.cursor];
+        let mut index = self.cursor;
+        while index > 0 && bytes[index - 1].is_ascii_whitespace() {
+            index -= 1;
+        }
+        while index > 0 && !bytes[index - 1].is_ascii_whitespace() {
+            index -= 1;
+        }
+        while index > 0 && !self.text.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    }
+
+    fn next_word(&self) -> usize {
+        let bytes = self.text.as_bytes();
+        let len = bytes.len();
+        let mut index = self.cursor;
+        while index < len && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        while index < len && !bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        while index < len && !self.text.is_char_boundary(index) {
+            index += 1;
+        }
+        index
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char(ch)
-                if !ch.is_control()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Char('a') if control && !alt => self.cursor = self.line_start(),
+            KeyCode::Char('e') if control && !alt => self.cursor = self.line_end(),
+            KeyCode::Char('u') if control && !alt => {
+                let start = self.line_start();
+                self.text.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Char('k') if control && !alt => {
+                let end = self.line_end();
+                self.text.drain(self.cursor..end);
+            }
+            KeyCode::Char('w') if control && !alt => {
+                let start = self.prev_word();
+                self.text.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Char('b') if alt && !control => self.cursor = self.prev_word(),
+            KeyCode::Char('f') if alt && !control => self.cursor = self.next_word(),
+            KeyCode::Left if alt => self.cursor = self.prev_word(),
+            KeyCode::Right if alt => self.cursor = self.next_word(),
+            KeyCode::Char(ch) if !ch.is_control() && !control && !alt => {
                 let mut encoded = [0; 4];
                 self.insert(ch.encode_utf8(&mut encoded));
             }
             KeyCode::Left => self.cursor = self.previous(),
             KeyCode::Right => self.cursor = self.next(),
-            KeyCode::Home => {
-                self.cursor = self.text[..self.cursor]
-                    .rfind('\n')
-                    .map_or(0, |index| index + 1)
-            }
-            KeyCode::End => {
-                self.cursor = self.text[self.cursor..]
-                    .find('\n')
-                    .map_or(self.text.len(), |index| self.cursor + index)
-            }
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
             KeyCode::Backspace => {
                 let previous = self.previous();
                 self.text.drain(previous..self.cursor);
@@ -493,5 +585,143 @@ impl Draft {
             _ => return false,
         }
         true
+    }
+}
+
+const MAX_HISTORY_ENTRIES: usize = 500;
+
+#[derive(Default)]
+struct History {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+    saved_draft: String,
+    path: Option<std::path::PathBuf>,
+}
+
+impl History {
+    fn load() -> Self {
+        let path = crate::config::home_dir().map(|home| home.join(".rpi").join("history.txt"));
+        let mut entries = Vec::new();
+        if let Some(path) = &path
+            && let Ok(content) = std::fs::read_to_string(path)
+        {
+            for line in content.lines() {
+                if line.starts_with("#V2") {
+                    continue;
+                }
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    entries.push(trimmed.replace("\\n", "\n"));
+                }
+            }
+            if entries.len() > MAX_HISTORY_ENTRIES {
+                let keep_from = entries.len() - MAX_HISTORY_ENTRIES;
+                entries.drain(..keep_from);
+            }
+        }
+        Self {
+            entries,
+            cursor: None,
+            saved_draft: String::new(),
+            path,
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        self.cursor = None;
+        self.saved_draft.clear();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.entries.last().map(String::as_str) != Some(trimmed) {
+            self.entries.push(trimmed.to_owned());
+            if self.entries.len() > MAX_HISTORY_ENTRIES {
+                self.entries.remove(0);
+            }
+            if let Some(path) = &self.path {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    use std::io::Write;
+                    let encoded = trimmed.replace('\n', "\\n");
+                    let _ = writeln!(file, "{encoded}");
+                }
+            }
+        }
+    }
+
+    fn previous(&mut self, current_draft: &str) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let next_index = match self.cursor {
+            None => {
+                self.saved_draft = current_draft.to_owned();
+                self.entries.len() - 1
+            }
+            Some(0) => return None,
+            Some(index) => index - 1,
+        };
+        self.cursor = Some(next_index);
+        self.entries.get(next_index).cloned()
+    }
+
+    fn next(&mut self) -> Option<String> {
+        let index = self.cursor?;
+        if index + 1 < self.entries.len() {
+            let next_index = index + 1;
+            self.cursor = Some(next_index);
+            self.entries.get(next_index).cloned()
+        } else {
+            self.cursor = None;
+            Some(std::mem::take(&mut self.saved_draft))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_readline_shortcuts_edit_words_and_lines() {
+        let mut draft = Draft::new("hello world rust".into());
+        assert!(draft.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)));
+        assert_eq!(draft.text, "hello world ");
+
+        assert!(draft.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)));
+        assert_eq!(draft.cursor, 0);
+
+        assert!(draft.key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+        assert_eq!(draft.cursor, 5);
+
+        assert!(draft.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)));
+        assert_eq!(draft.text, "hello");
+
+        assert!(draft.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        assert_eq!(draft.text, "");
+    }
+
+    #[test]
+    fn history_navigates_and_restores_unsent_draft() {
+        let mut history = History::default();
+        history.push("first prompt");
+        history.push("second prompt");
+
+        assert_eq!(history.previous("wip"), Some("second prompt".into()));
+        assert_eq!(
+            history.previous("second prompt"),
+            Some("first prompt".into())
+        );
+        assert_eq!(history.previous("first prompt"), None);
+        assert_eq!(history.next(), Some("second prompt".into()));
+        assert_eq!(history.next(), Some("wip".into()));
+        assert_eq!(history.next(), None);
     }
 }

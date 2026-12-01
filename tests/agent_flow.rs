@@ -54,6 +54,7 @@ impl Provider for ScriptedProvider {
             usage: Usage {
                 input_tokens: 12,
                 output_tokens: 6,
+                ..Usage::default()
             },
         })
     }
@@ -70,6 +71,7 @@ fn test_settings(approval: ApprovalMode) -> AgentSettings {
         conventions: Vec::new(),
         approval,
         max_retries: 1,
+        max_steps: 32,
     }
 }
 
@@ -147,4 +149,35 @@ fn read_only_mode_blocks_mutating_tools_through_public_agent() {
     let report = agent.run_turn("try writing", &mut ui).unwrap();
     assert_eq!(report.tool_calls, 1);
     assert!(!ws.path().join("blocked.txt").exists());
+}
+
+#[test]
+fn max_steps_stops_runaway_tool_loop_without_rolling_back() {
+    let ws = TempWorkspace::new("agent-max-steps");
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![
+        vec![ContentBlock::ToolUse {
+            id: "c1".into(),
+            name: "write".into(),
+            input: json!({"path": "step1.txt", "content": "kept"}),
+        }],
+        vec![ContentBlock::ToolUse {
+            id: "c2".into(),
+            name: "write".into(),
+            input: json!({"path": "step2.txt", "content": "should not run"}),
+        }],
+    ]));
+    let mut settings = test_settings(ApprovalMode::Auto);
+    settings.max_steps = 1;
+    let mut agent = Agent::new(
+        provider,
+        ToolRegistry::builtin(false),
+        settings,
+        ToolContext::new(ws.path(), false),
+    );
+    let mut ui = PlainUi::new(rpi::ui::Style::plain());
+    let report = agent.run_turn("loop", &mut ui).expect("graceful stop");
+    assert_eq!(report.steps, 1);
+    assert_eq!(report.tool_calls, 1);
+    assert!(ws.path().join("step1.txt").exists());
+    assert!(!ws.path().join("step2.txt").exists());
 }

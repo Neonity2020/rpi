@@ -35,6 +35,7 @@ pub struct AgentSettings {
     pub conventions: Vec<ConventionFile>,
     pub approval: ApprovalMode,
     pub max_retries: usize,
+    pub max_steps: usize,
 }
 
 impl AgentSettings {
@@ -50,6 +51,7 @@ impl AgentSettings {
             conventions,
             approval: config.approval,
             max_retries: config.max_retries,
+            max_steps: config.max_steps,
         }
     }
 }

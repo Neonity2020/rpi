@@ -346,3 +346,118 @@ fn rpc_applies_system_instructions_model_override_and_survives_invalid_session_s
     rpc.stop();
     provider.join().expect("mock provider thread");
 }
+
+#[test]
+fn rpc_supports_history_update_undo_and_compact() {
+    let home = TempWorkspace::new("rpc-extra-home");
+    let cwd = TempWorkspace::new("rpc-extra-cwd");
+    let tool_arguments = json!({"path": "undo_me.txt", "content": "written by rpc"}).to_string();
+    let tool_call = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-undo", "function": {"name": "write", "arguments": tool_arguments}}]}, "finish_reason": null}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    );
+    let (base_url, captured, provider) = mock_openai_server_with_capture(vec![
+        tool_call,
+        text_response("file written"),
+        text_response("second reply"),
+    ]);
+    let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
+
+    let init = rpc.request(1, "initialize", json!({}));
+    assert_eq!(init["result"]["capabilities"]["sessionHistory"], true);
+    assert_eq!(init["result"]["capabilities"]["sessionUpdate"], true);
+    assert_eq!(init["result"]["capabilities"]["compaction"], true);
+    assert_eq!(init["result"]["capabilities"]["undo"], true);
+
+    let started = rpc.request(2, "session/start", json!({"approvalMode": "auto"}));
+    let session_id = started["result"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(started["result"]["approvalMode"], "auto");
+    assert_eq!(started["result"]["messageCount"], 0);
+
+    // Turn 1: write a file via tool call
+    rpc.request(
+        3,
+        "turn/start",
+        json!({"sessionId": session_id, "turnId": "t1", "input": "create undo_me.txt"}),
+    );
+    loop {
+        let event = rpc.read();
+        if event["params"]["type"] == "turn.completed" {
+            assert_eq!(event["params"]["payload"]["state"], "completed");
+            break;
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("undo_me.txt")).unwrap(),
+        "written by rpc"
+    );
+
+    // session/history returns active transcript and context metrics
+    let history = rpc.request(4, "session/history", json!({"sessionId": session_id}));
+    assert!(history["result"]["messageCount"].as_u64().unwrap() >= 3);
+    assert!(
+        history["result"]["context"]["contextWindow"]
+            .as_u64()
+            .is_some()
+    );
+
+    // session/undo removes the newly created file
+    let undo = rpc.request(5, "session/undo", json!({"sessionId": session_id}));
+    assert!(undo.get("error").is_none(), "{undo}");
+    assert_eq!(undo["result"]["remaining"], 0);
+    assert!(!cwd.path().join("undo_me.txt").exists());
+
+    // session/update switches model and approval mode
+    let updated = rpc.request(
+        6,
+        "session/update",
+        json!({
+            "sessionId": session_id,
+            "model": "gpt-4.1",
+            "approvalMode": "read-only"
+        }),
+    );
+    assert!(updated.get("error").is_none(), "{updated}");
+    assert_eq!(updated["result"]["model"], "gpt-4.1");
+    assert_eq!(updated["result"]["approvalMode"], "read-only");
+
+    // Turn 2 verifies updated model is sent to the provider
+    rpc.request(
+        7,
+        "turn/start",
+        json!({"sessionId": session_id, "turnId": "t2", "input": "summarize"}),
+    );
+    loop {
+        let event = rpc.read();
+        if event["params"]["type"] == "turn.completed" {
+            assert_eq!(event["params"]["payload"]["state"], "completed");
+            break;
+        }
+    }
+
+    // session/compact succeeds cleanly (may return compacted: false on short transcript)
+    let compact = rpc.request(8, "session/compact", json!({"sessionId": session_id}));
+    assert!(compact.get("error").is_none(), "{compact}");
+    assert!(compact["result"]["compacted"].is_boolean());
+
+    let requests = captured.lock().expect("lock captured requests");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2]["model"], "gpt-4.1");
+
+    rpc.request(9, "session/stop", json!({"sessionId": session_id}));
+    // session/history still works for stopped sessions loaded from disk
+    let persisted = rpc.request(10, "session/history", json!({"sessionId": session_id}));
+    assert!(persisted.get("error").is_none(), "{persisted}");
+    if compact["result"]["compacted"] == true {
+        assert_eq!(
+            persisted["result"]["messageCount"],
+            compact["result"]["afterMessages"]
+        );
+    } else {
+        assert!(persisted["result"]["messageCount"].as_u64().unwrap() >= 5);
+    }
+
+    rpc.stop();
+    provider.join().expect("mock provider thread");
+}

@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::approval::{self, ApprovalDecision, ApprovalMode, ApprovalRequest};
 use crate::context;
 use crate::error::{Error, Result};
-use crate::model::{ContentBlock, Message, Usage};
+use crate::model::{ContentBlock, Message};
 use crate::tools::ToolOutcome;
 use crate::ui::{Ui, preview_args};
 
@@ -163,16 +163,7 @@ impl Agent {
                     text: transcript,
                     steps,
                     tool_calls,
-                    usage: Usage {
-                        input_tokens: self
-                            .usage
-                            .input_tokens
-                            .saturating_sub(usage_before.input_tokens),
-                        output_tokens: self
-                            .usage
-                            .output_tokens
-                            .saturating_sub(usage_before.output_tokens),
-                    },
+                    usage: self.usage.delta_since(usage_before),
                     elapsed: started.elapsed(),
                     compacted,
                 });
@@ -200,6 +191,20 @@ impl Agent {
                 });
             }
             self.messages.push(Message::tool_results(results));
+            if self.settings.max_steps > 0 && steps >= self.settings.max_steps {
+                ui.on_notice(&format!(
+                    "reached max steps ({}); send another prompt to continue",
+                    self.settings.max_steps
+                ));
+                return Ok(TurnReport {
+                    text: transcript,
+                    steps,
+                    tool_calls,
+                    usage: self.usage.delta_since(usage_before),
+                    elapsed: started.elapsed(),
+                    compacted,
+                });
+            }
         }
     }
 

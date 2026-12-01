@@ -3,18 +3,18 @@ import Layout from '../layouts/Layout.astro';
 
 const features = [
   {
-    title: 'Minimal & self-contained',
-    body: 'Written in Rust with a synchronous core. The full-screen UI, streaming REPL, and scriptable mode ship in one binary.',
+    title: 'Full-screen TUI & JSON-RPC',
+    body: 'Ships a Ratatui terminal UI by default (Markdown rendering, persistent history, live context bar), plus streaming REPL, --output-format json, and a JSON-RPC 2.0 stdio server (--mode rpc) in one Rust binary.',
     tag: 'rust',
   },
   {
-    title: 'Streaming, retries & Ctrl+C',
-    body: 'OpenAI Chat Completions, Anthropic Messages, Xiaomi MiMo, and DeepSeek over SSE with non-streaming fallback, transient 429/5xx/stream retries, and instant Ctrl+C process-group reaping.',
+    title: 'Prompt Caching, retries & Ctrl+C',
+    body: 'OpenAI, Anthropic (with automatic ephemeral Prompt Caching), Xiaomi MiMo, and DeepSeek over SSE with non-streaming fallback, 429/5xx retries, and instant Ctrl+C process-group reaping.',
     tag: 'resilience',
   },
   {
-    title: 'Approval modes & /undo',
-    body: 'Run in auto, ask (high-risk re-confirmation), or read-only mode. Every write and edit renders an inline colored diff and pushes to a hash-checked /undo stack.',
+    title: 'Approval modes, /undo & max_steps',
+    body: 'Run in auto, ask (high-risk re-confirmation), or read-only mode. Every write and edit renders an inline colored diff, pushes to a hash-checked /undo stack, and respects configurable max_steps.',
     tag: 'trust',
   },
   {
@@ -23,13 +23,13 @@ const features = [
     tag: 'tokens',
   },
   {
-    title: 'Resumable transcripts',
-    body: 'Every message, tool call, and compaction checkpoint is appended to JSONL sessions. Browse and jump across threads with /sessions, /resume, or --session.',
+    title: 'Resumable JSONL transcripts',
+    body: 'Every message, tool call, and compaction checkpoint is appended to JSONL sessions. Browse and jump across threads with /sessions, /resume, --session, or RPC session/history.',
     tag: 'jsonl',
   },
   {
-    title: 'Project conventions',
-    body: 'Automatically discovers AGENTS.md, .rpi/rules.md, .rpi/instructions.md, and CLAUDE.md from ~/.rpi/ and the git root down to your working directory.',
+    title: 'Project conventions & .gitignore',
+    body: 'Automatically discovers AGENTS.md, .rpi/rules.md, .rpi/instructions.md, and CLAUDE.md from ~/.rpi/ and the git root down to cwd, while grep and find respect .gitignore rules.',
     tag: 'agents.md',
   },
 ];
@@ -57,8 +57,8 @@ const tools = [
   { name: 'write', desc: 'Create or overwrite a file (auto-creating parents)', args: 'path, content' },
   { name: 'edit', desc: 'Exact byte-for-byte string replacement', args: 'old_string, new_string' },
   { name: 'ls', desc: 'List directory entries, directories first', args: 'path, limit' },
-  { name: 'grep', desc: 'Regex search over file contents', args: 'pattern, path, glob' },
-  { name: 'find', desc: 'Wildcard search on file names', args: 'pattern, path, limit' },
+  { name: 'grep', desc: 'Regex search over file contents (.gitignore-aware)', args: 'pattern, path, glob' },
+  { name: 'find', desc: 'Wildcard search on file names (.gitignore-aware)', args: 'pattern, path, limit' },
   { name: 'bash', desc: 'Execute sh -c with timeout and process-group Ctrl+C kill', args: 'command, timeout_ms, cwd' },
 ];
 ---
@@ -97,7 +97,7 @@ const tools = [
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <p class="eyebrow">Rust · 8k LOC · zero framework</p>
+          <p class="eyebrow">v0.3.0 · Rust · single binary</p>
           <h1>A coding agent you can actually <em>read</em>.</h1>
           <p class="lede">
             <code>rpi</code> streams answers from an LLM, executes real tools in your working
@@ -120,7 +120,7 @@ const tools = [
             <span class="dot"></span><span class="dot"></span><span class="dot"></span>
             <span class="terminal-title">rpi — ~/project</span>
           </div>
-          <pre class="terminal-body"><code><span class="line dim">rpi 0.2.0 — gpt-4o-mini via openai</span>
+          <pre class="terminal-body"><code><span class="line dim">rpi 0.3.0 — gpt-4o-mini via openai</span>
 <span class="line dim">cwd /Users/me/project   tools read, write, edit, …</span>
 <span class="line"> </span>
 <span class="line"><span class="prompt">rpi></span><span class="type-target" data-text=" why is the parser test failing?"> why is the parser test failing?</span><span class="cursor">▋</span></span>
@@ -221,7 +221,7 @@ const tools = [
             <span class="step-n">1</span>
             <div>
               <h3>Install</h3>
-              <p class="muted">Requires a stable Rust toolchain (Edition 2024, Rust ≥ 1.85).</p>
+              <p class="muted">Requires a stable Rust toolchain (Edition 2024, Rust ≥ 1.89).</p>
               <pre><code><span class="dim">$</span> cargo install --path .</code></pre>
             </div>
           </article>
@@ -238,11 +238,12 @@ const tools = [
             <span class="step-n">3</span>
             <div>
               <h3>Run</h3>
-              <p class="muted">Drop into the REPL, or script it with one-shot mode.</p>
-              <pre><code><span class="dim">$</span> rpi                          <span class="dim"># full-screen terminal UI</span>
-<span class="dim">$</span> rpi --approval ask           <span class="dim"># confirm write, edit, and bash</span>
-<span class="dim">$</span> rpi --read-only -p "inspect" <span class="dim"># one-shot without mutating tools</span>
-<span class="dim">$</span> rpi -r                       <span class="dim"># resume latest session</span></code></pre>
+              <p class="muted">Launch the TUI, script it with JSON output, or embed it over RPC.</p>
+              <pre><code><span class="dim">$</span> rpi                                  <span class="dim"># full-screen terminal UI</span>
+<span class="dim">$</span> rpi --approval ask                   <span class="dim"># confirm write, edit, and bash</span>
+<span class="dim">$</span> rpi -p --output-format json "audit"  <span class="dim"># structured JSON for CI &amp; scripts</span>
+<span class="dim">$</span> rpi --mode rpc                       <span class="dim"># JSON-RPC 2.0 stdio server</span>
+<span class="dim">$</span> rpi -r                               <span class="dim"># resume latest session</span></code></pre>
             </div>
           </article>
         </div>

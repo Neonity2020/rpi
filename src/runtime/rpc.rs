@@ -24,10 +24,15 @@ const RESUME_VERSION: u32 = 1;
 
 struct RpcSession {
     id: String,
+    config: Config,
     session: Session,
     agent: Agent,
     persisted: usize,
 }
+
+struct DiscardUi;
+
+impl Ui for DiscardUi {}
 
 struct RpcRuntime {
     cwd: PathBuf,
@@ -245,6 +250,10 @@ fn handle_request(runtime: &Arc<RpcRuntime>, id: Value, method: &str, params: Va
                     "streaming": true,
                     "toolApproval": true,
                     "modelSwitch": true,
+                    "sessionHistory": true,
+                    "sessionUpdate": true,
+                    "compaction": true,
+                    "undo": true,
                 },
                 "provider": runtime.config.provider,
                 "model": runtime.config.model,
@@ -261,6 +270,10 @@ fn handle_request(runtime: &Arc<RpcRuntime>, id: Value, method: &str, params: Va
             )
         }
         "session/start" => start_session(runtime, id, params),
+        "session/history" => session_history(runtime, id, params),
+        "session/update" => update_session(runtime, id, params),
+        "session/compact" => compact_session(runtime, id, params),
+        "session/undo" => undo_session(runtime, id, params),
         "turn/start" => start_turn(runtime, id, params),
         "turn/interrupt" => interrupt_turn(runtime, id, params),
         "approval/respond" => respond_to_approval(runtime, id, params),
@@ -273,6 +286,44 @@ fn handle_request(runtime: &Arc<RpcRuntime>, id: Value, method: &str, params: Va
     }
 }
 
+fn apply_provider_and_model(
+    base: &Config,
+    startup: &Config,
+    provider_param: Option<&str>,
+    model_param: Option<&str>,
+) -> Result<(Config, bool)> {
+    let target_provider = provider_param
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| base.provider.clone());
+    let provider_changed = target_provider != base.provider;
+    let mut next = if !provider_changed {
+        base.clone()
+    } else if target_provider == startup.provider {
+        startup.clone()
+    } else {
+        let mut switched = Config {
+            provider: target_provider,
+            base_url: None,
+            api_key: None,
+            ..startup.clone()
+        };
+        if let Some(default_model) = crate::config::default_model(&switched.provider) {
+            switched.model = default_model.to_string();
+        }
+        switched
+    };
+    if let Some(model) = model_param.map(str::trim).filter(|value| !value.is_empty()) {
+        next.model = model.to_string();
+    }
+    next.validate()?;
+    if provider_changed {
+        next.apply_provider_key_fallback_with(|key| std::env::var(key).ok());
+    }
+    Ok((next, provider_changed))
+}
+
 fn start_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()> {
     let mut slot = runtime
         .session
@@ -281,16 +332,20 @@ fn start_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<
     if slot.is_some() {
         return runtime.fail(id, -32002, "This RPC process already owns a session.");
     }
-    let mut agent_config = runtime.config.clone();
-    if let Some(model) = params.get("model").and_then(Value::as_str) {
-        agent_config.model = model.to_string();
-        agent_config.validate()?;
-    }
+    let (mut agent_config, _) = apply_provider_and_model(
+        &runtime.config,
+        &runtime.config,
+        params.get("provider").and_then(Value::as_str),
+        params.get("model").and_then(Value::as_str),
+    )?;
     if let Some(mode) = params.get("approvalMode").and_then(Value::as_str) {
         agent_config.approval = ApprovalMode::parse(mode)?;
     }
     if let Some(allow_shell) = params.get("allowShell").and_then(Value::as_bool) {
         agent_config.allow_shell = allow_shell;
+    }
+    if let Some(load_conventions) = params.get("loadConventions").and_then(Value::as_bool) {
+        agent_config.load_conventions = load_conventions;
     }
     let provider: Arc<dyn Provider> = provider::build(&agent_config)?.into();
     let resume_id = params.get("resumeSessionId").and_then(Value::as_str);
@@ -324,12 +379,17 @@ fn start_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<
         ToolContext::new(&runtime.cwd, agent_config.allow_shell),
     );
     agent.set_messages(messages.clone());
+    let message_count = messages.len();
     let cancel = agent.cancel_handle();
+    let response_provider = agent_config.provider.clone();
+    let response_model = agent_config.model.clone();
+    let response_approval = agent_config.approval.to_string();
     let session_state = RpcSession {
         id: session_id.clone(),
+        config: agent_config,
         session,
         agent,
-        persisted: messages.len(),
+        persisted: message_count,
     };
     *slot = Some(Arc::new(Mutex::new(session_state)));
     *runtime
@@ -344,7 +404,232 @@ fn start_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<
         id,
         json!({
             "sessionId": session_id,
+            "provider": response_provider,
+            "model": response_model,
+            "approvalMode": response_approval,
+            "messageCount": message_count,
             "resumeCursor": {"schemaVersion": RESUME_VERSION, "sessionId": session_id},
+        }),
+    )
+}
+
+fn require_active_session_idle(
+    runtime: &Arc<RpcRuntime>,
+    id: &Value,
+    session_id: &str,
+) -> Result<Option<Arc<Mutex<RpcSession>>>> {
+    if runtime
+        .session_id
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_deref()
+        != Some(session_id)
+    {
+        runtime.fail(id.clone(), -32004, "Session was not found.")?;
+        return Ok(None);
+    }
+    let session = runtime
+        .session
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let Some(session) = session else {
+        runtime.fail(id.clone(), -32004, "Session was not found.")?;
+        return Ok(None);
+    };
+    if runtime
+        .active_turn
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some()
+    {
+        runtime.fail(id.clone(), -32005, "A turn is currently running.")?;
+        return Ok(None);
+    }
+    Ok(Some(session))
+}
+
+fn session_history(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if session_id.is_empty() {
+        return runtime.fail(id, -32602, "session/history requires a sessionId.");
+    }
+    let is_active = runtime
+        .session_id
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_deref()
+        == Some(session_id);
+    if is_active {
+        let session = runtime
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(session) = session {
+            let guard = session.lock().unwrap_or_else(|error| error.into_inner());
+            let stats = guard.agent.context_stats();
+            let messages = guard.agent.messages();
+            return runtime.respond(
+                id,
+                json!({
+                    "sessionId": guard.id,
+                    "messages": messages,
+                    "messageCount": messages.len(),
+                    "usage": guard.agent.usage(),
+                    "context": {
+                        "contextWindow": stats.context_window,
+                        "effectiveTokens": stats.effective_tokens(),
+                        "utilizationPct": stats.utilization_pct(),
+                    },
+                }),
+            );
+        }
+    }
+    match Session::load_by_id(&runtime.cwd, session_id)? {
+        Some((loaded, messages)) => runtime.respond(
+            id,
+            json!({
+                "sessionId": loaded.id,
+                "messages": messages,
+                "messageCount": messages.len(),
+            }),
+        ),
+        None => runtime.fail(id, -32004, format!("Session '{session_id}' was not found.")),
+    }
+}
+
+fn update_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(session) = require_active_session_idle(runtime, &id, session_id)? else {
+        return Ok(());
+    };
+    let provider_param = params.get("provider").and_then(Value::as_str);
+    let model_param = params.get("model").and_then(Value::as_str);
+    let approval_param = params
+        .get("approvalMode")
+        .and_then(Value::as_str)
+        .map(ApprovalMode::parse)
+        .transpose()?;
+
+    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+    if provider_param.is_some() || model_param.is_some() {
+        let (next_config, provider_changed) =
+            apply_provider_and_model(&guard.config, &runtime.config, provider_param, model_param)?;
+        if provider_changed {
+            guard
+                .agent
+                .set_provider(provider::build(&next_config)?.into());
+        }
+        guard
+            .agent
+            .set_context_window(next_config.effective_context_window());
+        guard.agent.set_model(next_config.model.clone());
+        guard.config = next_config;
+    }
+    if let Some(mode) = approval_param {
+        guard.config.approval = mode;
+        guard.agent.set_approval_mode(mode);
+    }
+    let context_window = guard.agent.context_stats().context_window;
+    runtime.respond(
+        id,
+        json!({
+            "sessionId": guard.id,
+            "provider": guard.config.provider,
+            "model": guard.config.model,
+            "approvalMode": guard.config.approval.to_string(),
+            "contextWindow": context_window,
+        }),
+    )
+}
+
+fn compact_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(session) = require_active_session_idle(runtime, &id, session_id)? else {
+        return Ok(());
+    };
+    let focus = params
+        .get("focus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+    let mut ui = DiscardUi;
+    match guard.agent.compact(focus, &mut ui)? {
+        Some(report) => {
+            if let Err(error) = guard.session.append_compaction(guard.agent.messages()) {
+                let _ = runtime.event(
+                    "event",
+                    json!({
+                        "sessionId": guard.id,
+                        "type": "notice",
+                        "payload": {"message": format!("warning: session not saved: {error}")},
+                    }),
+                );
+            } else {
+                guard.persisted = guard.agent.messages().len();
+            }
+            runtime.respond(
+                id,
+                json!({
+                    "compacted": true,
+                    "beforeMessages": report.before_messages,
+                    "afterMessages": report.after_messages,
+                    "beforeTokens": report.before_tokens,
+                    "afterTokens": report.after_tokens,
+                    "prunedToolResults": report.pruned_tool_results,
+                    "usedLlmSummary": report.used_llm_summary,
+                }),
+            )
+        }
+        None => runtime.respond(id, json!({"compacted": false})),
+    }
+}
+
+fn undo_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(session) = require_active_session_idle(runtime, &id, session_id)? else {
+        return Ok(());
+    };
+    let drop_only = params.get("drop").and_then(Value::as_bool).unwrap_or(false);
+    let force = params
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let count = params
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+
+    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+    let mut reverted = Vec::new();
+    if drop_only {
+        reverted.push(guard.agent.drop_last_undo()?);
+    } else {
+        for _ in 0..count {
+            reverted.push(guard.agent.undo_last_edit_with(force)?);
+        }
+    }
+    runtime.respond(
+        id,
+        json!({
+            "reverted": reverted,
+            "remaining": guard.agent.undo_count(),
         }),
     )
 }
@@ -438,13 +723,10 @@ fn start_turn(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()>
             if let Some(next_model) = model_override.as_deref()
                 && next_model != session.agent.model()
             {
+                session.config.model = next_model.to_string();
+                let window = session.config.effective_context_window();
                 session.agent.set_model(next_model);
-                session
-                    .agent
-                    .set_context_window(crate::context::default_context_window(
-                        &runtime.config.provider,
-                        next_model,
-                    ));
+                session.agent.set_context_window(window);
             }
             let start = session.agent.messages().len();
             let mut ui = RpcUi {
@@ -463,8 +745,11 @@ fn start_turn(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()>
                         .session
                         .append_all(&session.agent.messages()[start..])
                 };
-                if persistence.is_ok() {
-                    session.persisted = session.agent.messages().len();
+                match persistence {
+                    Ok(()) => session.persisted = session.agent.messages().len(),
+                    Err(error) => {
+                        ui.on_notice(&format!("warning: session not saved: {error}"));
+                    }
                 }
             }
             let context_window = session.agent.context_stats().context_window;

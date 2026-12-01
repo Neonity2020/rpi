@@ -1,6 +1,6 @@
 [package]
 name = "rpi"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "rpi - a small, readable AI coding agent CLI"
@@ -19,6 +19,7 @@ path = "src/main.rs"
 ctrlc = "3.5.3"
 crossterm = "0.29"
 dotenvy = "0.15.7"
+pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = "1.12"
 rustyline = "18.0"

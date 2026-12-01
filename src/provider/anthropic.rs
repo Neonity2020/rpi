@@ -53,31 +53,39 @@ impl AnthropicProvider {
     }
 
     fn request_body(&self, request: &ChatRequest<'_>) -> Value {
+        let mut messages = messages_payload(request.messages);
+        mark_last_user_cache_breakpoint(&mut messages);
         let mut body = json!({
             "model": request.model,
             "max_tokens": request.max_tokens,
-            "messages": messages_payload(request.messages),
+            "messages": messages,
             "stream": true,
             // Anthropic caps temperature at 1.0.
             "temperature": request.temperature.min(1.0),
         });
         if !request.system.is_empty() {
-            body["system"] = Value::String(request.system.to_string());
+            body["system"] = json!([{
+                "type": "text",
+                "text": request.system,
+                "cache_control": {"type": "ephemeral"},
+            }]);
         }
         if !request.tools.is_empty() {
-            body["tools"] = Value::Array(
-                request
-                    .tools
-                    .iter()
-                    .map(|spec| {
-                        json!({
-                            "name": spec.name,
-                            "description": spec.description,
-                            "input_schema": spec.schema,
-                        })
+            let mut tools: Vec<Value> = request
+                .tools
+                .iter()
+                .map(|spec| {
+                    json!({
+                        "name": spec.name,
+                        "description": spec.description,
+                        "input_schema": spec.schema,
                     })
-                    .collect(),
-            );
+                })
+                .collect();
+            if let Some(last) = tools.last_mut() {
+                last["cache_control"] = json!({"type": "ephemeral"});
+            }
+            body["tools"] = Value::Array(tools);
         }
         body
     }
@@ -476,12 +484,35 @@ fn push_thinking(blocks: &mut Vec<BlockAcc>, index: usize, chunk: &str) {
     }
 }
 
+fn mark_last_user_cache_breakpoint(messages: &mut [Value]) {
+    if messages.len() < 2 {
+        return;
+    }
+    if let Some(user_msg) = messages.iter_mut().rev().find(|m| m["role"] == "user")
+        && let Some(last_block) = user_msg
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            .and_then(|blocks| blocks.last_mut())
+    {
+        last_block["cache_control"] = json!({"type": "ephemeral"});
+    }
+}
+
 fn read_usage(entry: &Value, usage: &mut Usage) {
     if let Some(input) = entry.get("input_tokens").and_then(Value::as_u64) {
         usage.input_tokens = input;
     }
     if let Some(output) = entry.get("output_tokens").and_then(Value::as_u64) {
         usage.output_tokens = output;
+    }
+    if let Some(cache_read) = entry.get("cache_read_input_tokens").and_then(Value::as_u64) {
+        usage.cache_read_tokens = cache_read;
+    }
+    if let Some(cache_creation) = entry
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        usage.cache_creation_tokens = cache_creation;
     }
 }
 

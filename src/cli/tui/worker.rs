@@ -21,6 +21,7 @@ pub(super) struct Job {
 
 pub(super) enum Event {
     Text(String),
+    Thinking(String),
     AssistantEnd,
     ToolStart {
         name: String,
@@ -44,6 +45,8 @@ pub(super) enum Event {
     Finished {
         model: String,
         approval: ApprovalMode,
+        total_tokens: u64,
+        context_pct: f64,
     },
     Exit,
 }
@@ -117,9 +120,12 @@ pub(super) fn run(
         } else {
             run_prompt(&job.text, &mut agent, &mut conversation, &mut ui);
         }
+        let stats = agent.context_stats();
         ui.send(Event::Finished {
             model: agent.model().to_owned(),
             approval: agent.approval_mode(),
+            total_tokens: agent.usage().total(),
+            context_pct: stats.utilization_pct(),
         });
     }
 }
@@ -158,6 +164,10 @@ impl Ui for EventUi {
 
     fn on_text(&mut self, chunk: &str) {
         self.send(Event::Text(chunk.to_owned()));
+    }
+
+    fn on_thinking(&mut self, chunk: &str) {
+        self.send(Event::Thinking(chunk.to_owned()));
     }
 
     fn on_assistant_end(&mut self) {

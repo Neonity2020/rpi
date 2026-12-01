@@ -68,6 +68,9 @@ impl Config {
         if let Some(v) = nonempty("RPI_MAX_RETRIES") {
             self.max_retries = parse_env("RPI_MAX_RETRIES", &v)?;
         }
+        if let Some(v) = nonempty("RPI_MAX_STEPS") {
+            self.max_steps = parse_env("RPI_MAX_STEPS", &v)?;
+        }
         Ok(())
     }
 

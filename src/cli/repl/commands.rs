@@ -135,8 +135,16 @@ pub(in crate::cli) fn command(
         "/usage" | "/tokens" => {
             let usage = agent.usage();
             let stats = agent.context_stats();
+            let cache_note = if usage.cache_read_tokens > 0 || usage.cache_creation_tokens > 0 {
+                format!(
+                    " — cache: {} read / {} write",
+                    usage.cache_read_tokens, usage.cache_creation_tokens
+                )
+            } else {
+                String::new()
+            };
             ui.on_notice(&format!(
-                "tokens: {} in / {} out ({} total)",
+                "tokens: {} in / {} out ({} total){cache_note}",
                 usage.input_tokens,
                 usage.output_tokens,
                 usage.total()

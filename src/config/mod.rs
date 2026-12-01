@@ -59,6 +59,8 @@ pub struct Config {
     pub approval: ApprovalMode,
     /// Maximum automatic retries on transient provider errors (0..=5).
     pub max_retries: usize,
+    /// Maximum provider round-trips per user turn (1..=200).
+    pub max_steps: usize,
 }
 
 impl Default for Config {
@@ -80,6 +82,7 @@ impl Default for Config {
             load_conventions: true,
             approval: ApprovalMode::Auto,
             max_retries: 2,
+            max_steps: 32,
         }
     }
 }
@@ -101,6 +104,7 @@ struct PartialConfig {
     load_conventions: Option<bool>,
     approval: Option<ApprovalMode>,
     max_retries: Option<usize>,
+    max_steps: Option<usize>,
 }
 
 impl Config {
@@ -185,6 +189,9 @@ impl Config {
         if let Some(v) = parsed.max_retries {
             self.max_retries = v;
         }
+        if let Some(v) = parsed.max_steps {
+            self.max_steps = v;
+        }
         Ok(())
     }
 
@@ -230,6 +237,7 @@ impl Config {
         }
         self.timeout_secs = self.timeout_secs.clamp(1, 3600);
         self.max_retries = self.max_retries.min(5);
+        self.max_steps = self.max_steps.clamp(1, 200);
         if let Some(window) = self.context_window
             && window < 4096
         {

@@ -7,7 +7,7 @@
 ```text
 main.rs
   └─▶ cli (args, ui, conversation, repl, tui)
-        └─▶ runtime (agent/{mod,loop_runner,retry,undo}, approval, context/{mod,budget,compact}, session)
+        └─▶ runtime (agent/{mod,loop_runner,retry,undo}, approval, context/{mod,budget,compact}, rpc, session)
               ├─▶ provider (mod, sse, openai, anthropic)
               ├─▶ tools (mod, fs/{read,write,edit,ls}, search, shell)
               └─▶ config (mod, presets, env, conventions)
@@ -18,7 +18,7 @@ main.rs
 - **`src/config/`** — Multi-source configuration loading (CLI > env > `.env` > `config.json` > defaults), provider presets (`openai`, `anthropic`, `mimo`, `deepseek`), and repository convention discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`).
 - **`src/provider/`** — Wire adapters (`OpenAiProvider`, `AnthropicProvider`), shared WHATWG SSE parser, and retryable transport error classification.
 - **`src/tools/`** — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem (`read`, `write`, `edit`, `ls`), search (`grep`, `find`), and shell (`bash`) tools.
-- **`src/runtime/`** — `Agent` synchronous turn loop, transient retry backoff, approval gating, `/undo` stack, 3-tier context governance, and append-only JSONL session storage.
+- **`src/runtime/`** — `Agent` synchronous turn loop, transient retry backoff, approval gating, `/undo` stack, 3-tier context governance, append-only JSONL session storage, and JSON-RPC 2.0 stdio server (`rpc.rs`, see `docs/rpc.md`).
 - **`src/cli/`** — CLI argument parsing, the `Ui` trait, the `rustyline` REPL, and the full-screen Ratatui frontend. The interactive frontends share slash commands and transcript persistence.
 
 ## TUI execution
@@ -32,4 +32,5 @@ The TUI event loop owns terminal input, drawing, and the prompt draft. A worker 
    - `tests/http_e2e.rs` — Loopback TCP wire-format tests for OpenAI & Anthropic.
    - `tests/agent_flow.rs` — Multi-step tool execution, retries, cancellation, and undo.
    - `tests/repl_commands.rs` — Non-TTY slash command execution against `Agent` and `Session`.
+   - `tests/rpc.rs` — JSON-RPC 2.0 stdio server mode, streaming events, approvals, interrupts, history, updates, compaction, and undo.
 3. **Binary verification (`scripts/verify/`)** — End-to-end smoke suite (`smoke.sh`), REPL Ctrl+C probe (`ctrlc_probe.py`), and full-screen TUI probe (`tui_probe.py`) against `mock_server.py`.

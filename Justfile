@@ -28,6 +28,11 @@ ctrlc-probe:
     cargo build
     python3 scripts/verify/ctrlc_probe.py
 
+# Run PTY full-screen TUI regression probe
+tui-probe:
+    cargo build
+    python3 scripts/verify/tui_probe.py
+
 # Full local/CI quality gate
 check: fmt-check clippy test smoke
 

@@ -202,6 +202,7 @@ fn run_turn(flavor: Flavor, provider_id: &str) -> (Vec<Recorded>, String, usize)
         conventions: Vec::new(),
         approval: config.approval,
         max_retries: config.max_retries,
+        max_steps: config.max_steps,
     };
     let ctx = ToolContext::new(workspace.path(), false);
     let agent_provider: Arc<dyn Provider> = agent_provider.into();
@@ -283,9 +284,14 @@ fn anthropic_wire_format_drives_a_tool_call() {
 
     let body: Value = serde_json::from_str(&first.body).expect("json body");
     assert_eq!(body["model"], "test-model");
-    assert_eq!(body["system"], "test system prompt");
+    assert_eq!(body["system"][0]["text"], "test system prompt");
+    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(body["messages"][0]["role"], "user");
     assert!(body["tools"][0]["input_schema"].is_object());
+    assert_eq!(
+        body["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
+        "ephemeral"
+    );
 
     // Tool result travels as a `user` message containing a tool_result block.
     let second: Value = serde_json::from_str(&recorded[1].body).expect("json body");
@@ -364,6 +370,7 @@ fn http_error_bodies_surface_to_the_user() {
             conventions: Vec::new(),
             approval: config.approval,
             max_retries: 0,
+            max_steps: 32,
         },
         ToolContext::new(std::env::temp_dir(), false),
     );
@@ -459,6 +466,7 @@ fn transient_429_is_retried_and_succeeds() {
             conventions: Vec::new(),
             approval: config.approval,
             max_retries: config.max_retries,
+            max_steps: config.max_steps,
         },
         ToolContext::new(std::env::temp_dir(), false),
     );
@@ -551,6 +559,7 @@ fn truncated_sse_stream_before_first_token_is_retried_and_succeeds() {
             conventions: Vec::new(),
             approval: config.approval,
             max_retries: config.max_retries,
+            max_steps: config.max_steps,
         },
         ToolContext::new(std::env::temp_dir(), false),
     );

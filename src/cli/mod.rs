@@ -49,7 +49,7 @@ pub fn run() -> Result<()> {
     }
 
     let prompt = cli.prompt.join(" ");
-    let interactive_mode = prompt.trim().is_empty() && !cli.print;
+    let interactive_mode = prompt.trim().is_empty() && !cli.print && cli.output_format.is_none();
     if !interactive_mode && prompt.trim().is_empty() {
         return Err(Error::Config(
             "no prompt provided; pass text after -p or run rpi without arguments for interactive mode"
@@ -124,6 +124,35 @@ pub fn run() -> Result<()> {
             &mut StreamUi::new(style),
             &config,
         );
+    }
+
+    if cli.output_format.as_deref() == Some("json") {
+        struct SilentUi;
+        impl Ui for SilentUi {}
+        let mut silent_ui = SilentUi;
+        let snapshot = agent.messages().len();
+        let report = agent.run_turn(&prompt, &mut silent_ui)?;
+        let session = match existing_session {
+            Some(session) => session,
+            None => Session::create(&cwd, &config.model)?,
+        };
+        if report.compacted {
+            session.append_compaction(agent.messages())?;
+        } else {
+            session.append_all(&agent.messages()[snapshot..])?;
+        }
+        let payload = serde_json::json!({
+            "session_id": session.id,
+            "provider": config.provider,
+            "model": config.model,
+            "text": report.text,
+            "steps": report.steps,
+            "tool_calls": report.tool_calls,
+            "usage": report.usage,
+            "elapsed_ms": report.elapsed.as_millis(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
     }
 
     let mut plain_ui = PlainUi::new(style);

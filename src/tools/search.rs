@@ -203,11 +203,95 @@ impl Tool for FindTool {
     }
 }
 
-/// Depth-first traversal over files, skipping build/VCS directories and
-/// symlinked directories (which could form cycles).
+/// Lightweight `.gitignore` rule set loaded from `.gitignore` files encountered during traversal.
+#[derive(Clone, Default)]
+struct IgnoreRule {
+    pattern: String,
+    dir_only: bool,
+    anchored: bool,
+    negated: bool,
+    base: std::path::PathBuf,
+}
+
+impl IgnoreRule {
+    fn parse(line: &str, base: &Path) -> Option<Self> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let (negated, rest) = match trimmed.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, trimmed),
+        };
+        let (dir_only, rest) = match rest.strip_suffix('/') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let (anchored, rest) = match rest.strip_prefix('/') {
+            Some(r) => (true, r),
+            None => (rest.contains('/'), rest),
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        Some(Self {
+            pattern: rest.to_string(),
+            dir_only,
+            anchored,
+            negated,
+            base: base.to_path_buf(),
+        })
+    }
+
+    fn matches(&self, path: &Path, is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        let Ok(rel) = path.strip_prefix(&self.base) else {
+            return false;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if self.anchored {
+            wildcard_match(&self.pattern, &rel_str)
+        } else {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            wildcard_match(&self.pattern, &name) || wildcard_match(&self.pattern, &rel_str)
+        }
+    }
+}
+
+fn load_gitignore(dir: &Path, rules: &mut Vec<IgnoreRule>) {
+    let ignore_file = dir.join(".gitignore");
+    let Ok(content) = stdfs::read_to_string(&ignore_file) else {
+        return;
+    };
+    for line in content.lines() {
+        if let Some(rule) = IgnoreRule::parse(line, dir) {
+            rules.push(rule);
+        }
+    }
+}
+
+fn is_ignored(rules: &[IgnoreRule], path: &Path, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.matches(path, is_dir) {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+/// Depth-first traversal over files, skipping build/VCS directories, `.gitignore`
+/// entries, and symlinked directories (which could form cycles).
 fn walk_files(root: &Path, mut visit: impl FnMut(&Path) -> bool) {
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
+    let mut initial_rules = Vec::new();
+    load_gitignore(root, &mut initial_rules);
+    let mut stack = vec![(root.to_path_buf(), 0usize, initial_rules)];
+    while let Some((dir, depth, rules)) = stack.pop() {
         if depth > MAX_SCAN_DEPTH {
             continue;
         }
@@ -222,12 +306,20 @@ fn walk_files(root: &Path, mut visit: impl FnMut(&Path) -> bool) {
             if file_type.is_symlink() {
                 continue;
             }
-            if file_type.is_dir() {
+            let is_dir = file_type.is_dir();
+            if is_dir {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if SKIP_DIRS.contains(&name.as_str()) {
                     continue;
                 }
-                stack.push((path, depth + 1));
+            }
+            if is_ignored(&rules, &path, is_dir) {
+                continue;
+            }
+            if is_dir {
+                let mut child_rules = rules.clone();
+                load_gitignore(&path, &mut child_rules);
+                stack.push((path, depth + 1, child_rules));
             } else if file_type.is_file() && !visit(&path) {
                 return;
             }
@@ -362,6 +454,42 @@ mod tests {
         let outcome = GrepTool.run(&json!({"pattern": "hi"}), &ctx);
         assert!(
             outcome.content.contains("no matches"),
+            "{}",
+            outcome.content
+        );
+    }
+
+    #[test]
+    fn search_respects_gitignore_rules_and_negations() {
+        let ws = temp_workspace("gitignore");
+        let ctx = ToolContext::new(ws.path(), false);
+        WriteTool.run(
+            &json!({"path": ".gitignore", "content": "*.log\n!keep.log\ngenerated/\n"}),
+            &ctx,
+        );
+        WriteTool.run(&json!({"path": "debug.log", "content": "needle"}), &ctx);
+        WriteTool.run(&json!({"path": "keep.log", "content": "needle"}), &ctx);
+        WriteTool.run(
+            &json!({"path": "generated/out.txt", "content": "needle"}),
+            &ctx,
+        );
+        WriteTool.run(&json!({"path": "src/main.rs", "content": "needle"}), &ctx);
+
+        let outcome = GrepTool.run(&json!({"pattern": "needle"}), &ctx);
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(
+            outcome.content.contains("src/main.rs"),
+            "{}",
+            outcome.content
+        );
+        assert!(outcome.content.contains("keep.log"), "{}", outcome.content);
+        assert!(
+            !outcome.content.contains("debug.log"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            !outcome.content.contains("generated/out.txt"),
             "{}",
             outcome.content
         );

@@ -58,6 +58,7 @@ impl Provider for ScriptedProvider {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 5,
+                ..Usage::default()
             },
         })
     }
@@ -74,6 +75,7 @@ fn settings() -> AgentSettings {
         conventions: Vec::new(),
         approval: ApprovalMode::Auto,
         max_retries: 2,
+        max_steps: 32,
     }
 }
 

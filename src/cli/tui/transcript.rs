@@ -1,16 +1,20 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::markdown::{MarkdownStreamCollector, MarkdownStyles, render_markdown};
 use crate::model::{ContentBlock, Message, Role};
 use crate::tools::ToolOutcome;
 use crate::ui::preview_args;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     User,
+    Thinking,
     Reply,
     Tool,
     Notice,
@@ -21,30 +25,66 @@ struct Entry {
     text: String,
     detail: Option<String>,
     expanded: bool,
-    lines: Vec<String>,
+    stream: Option<MarkdownStreamCollector>,
+    lines: Vec<Line<'static>>,
 }
 
 impl Entry {
-    fn refresh(&mut self, width: usize) {
+    fn refresh(&mut self, width: usize, color: bool) {
         if !self.lines.is_empty() {
             return;
         }
-        self.lines = wrapped(&self.text, width);
-        if self.expanded
-            && let Some(detail) = &self.detail
-        {
-            self.lines.extend(wrapped(detail, width));
+        match self.kind {
+            Kind::Reply => {
+                let styles = MarkdownStyles::new(color);
+                let label_style = Style::default().add_modifier(Modifier::BOLD | Modifier::DIM);
+                self.lines.push(Line::styled("rpi", label_style));
+                if let Some(stream) = &mut self.stream {
+                    self.lines.extend(stream.render(width, styles));
+                } else {
+                    self.lines
+                        .extend(render_markdown(&self.text, width, styles));
+                }
+            }
+            kind => {
+                let style = entry_style(kind, color);
+                self.lines = wrapped(&self.text, width)
+                    .into_iter()
+                    .map(|line| Line::styled(line, style))
+                    .collect();
+                if self.expanded
+                    && let Some(detail) = &self.detail
+                {
+                    self.lines.extend(
+                        wrapped(detail, width)
+                            .into_iter()
+                            .map(|line| Line::styled(line, style)),
+                    );
+                }
+            }
         }
-        self.lines.push(String::new());
+        self.lines.push(Line::default());
+    }
+}
+
+fn entry_style(kind: Kind, color: bool) -> Style {
+    match kind {
+        Kind::User if color => Style::default().fg(Color::Cyan),
+        Kind::Thinking => Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC),
+        Kind::Tool if color => Style::default().fg(Color::LightYellow),
+        Kind::Notice => Style::default().add_modifier(Modifier::DIM),
+        _ => Style::default(),
     }
 }
 
 #[derive(Default)]
 pub(super) struct Transcript {
     entries: Vec<Entry>,
+    thinking: Option<usize>,
     reply: Option<usize>,
     tool: Option<usize>,
     width: usize,
+    color: Option<bool>,
     anchor: Option<usize>,
     top: usize,
     height: usize,
@@ -95,7 +135,8 @@ impl Transcript {
     pub fn push(&mut self, kind: Kind, text: &str) -> usize {
         let prefix = match kind {
             Kind::User => "You  ",
-            Kind::Reply => "rpi  ",
+            Kind::Thinking => "Thinking  ",
+            Kind::Reply => "",
             Kind::Tool => "Tool  ",
             Kind::Notice => "",
         };
@@ -105,22 +146,54 @@ impl Transcript {
             text: format!("{prefix}{}", clean(text)),
             detail: None,
             expanded: false,
+            stream: None,
             lines: Vec::new(),
         });
         index
     }
 
-    pub fn text(&mut self, chunk: &str) {
-        if let Some(index) = self.reply {
+    pub fn thinking(&mut self, chunk: &str) {
+        if let Some(index) = self.thinking {
             self.entries[index].text.push_str(&clean(chunk));
             self.entries[index].lines.clear();
         } else {
-            self.reply = Some(self.push(Kind::Reply, chunk));
+            self.thinking = Some(self.push(Kind::Thinking, chunk));
+        }
+    }
+
+    pub fn text(&mut self, chunk: &str) {
+        self.thinking = None;
+        let cleaned = clean(chunk);
+        if let Some(index) = self.reply {
+            let entry = &mut self.entries[index];
+            entry.text.push_str(&cleaned);
+            if let Some(stream) = &mut entry.stream {
+                stream.push_delta(&cleaned);
+            }
+            entry.lines.clear();
+        } else {
+            let mut collector = MarkdownStreamCollector::default();
+            collector.push_delta(&cleaned);
+            let index = self.entries.len();
+            self.entries.push(Entry {
+                kind: Kind::Reply,
+                text: cleaned,
+                detail: None,
+                expanded: false,
+                stream: Some(collector),
+                lines: Vec::new(),
+            });
+            self.reply = Some(index);
         }
     }
 
     pub fn end_reply(&mut self) {
-        self.reply = None;
+        self.thinking = None;
+        if let Some(index) = self.reply.take() {
+            let entry = &mut self.entries[index];
+            entry.stream = None;
+            entry.lines.clear();
+        }
     }
 
     pub fn end_tool(&mut self) {
@@ -182,9 +255,15 @@ impl Transcript {
         self.anchor = None;
     }
 
-    pub fn visible(&mut self, width: usize, height: usize) -> impl Iterator<Item = (Kind, &str)> {
-        if self.width != width {
+    pub fn visible(
+        &mut self,
+        width: usize,
+        height: usize,
+        color: bool,
+    ) -> impl Iterator<Item = &Line<'static>> {
+        if self.width != width || self.color != Some(color) {
             self.width = width;
+            self.color = Some(color);
             for entry in &mut self.entries {
                 entry.lines.clear();
             }
@@ -192,7 +271,7 @@ impl Transcript {
         self.height = height;
         let mut total = 0;
         for entry in &mut self.entries {
-            entry.refresh(width);
+            entry.refresh(width, color);
             total += entry.lines.len();
         }
         let end = total.saturating_sub(height);
@@ -215,7 +294,7 @@ impl Transcript {
         for entry in &self.entries[start..] {
             self.bottom += 1;
             for line in entry.lines.iter().skip(self.top.saturating_sub(row)) {
-                visible_rows.push((entry.kind, line.as_str()));
+                visible_rows.push(line);
                 if visible_rows.len() >= height {
                     return visible_rows.into_iter();
                 }
@@ -290,19 +369,50 @@ mod tests {
         for text in ["one", "two", "three", "four"] {
             transcript.push(Kind::Notice, text);
         }
-        transcript.visible(10, 3).count();
+        transcript.visible(10, 3, true).count();
         transcript.page(false);
         let earlier: Vec<_> = transcript
-            .visible(10, 3)
-            .map(|(_, text)| text.to_owned())
+            .visible(10, 3, true)
+            .map(ToString::to_string)
             .collect();
         transcript.push(Kind::Notice, "five");
         let anchored: Vec<_> = transcript
-            .visible(10, 3)
-            .map(|(_, text)| text.to_owned())
+            .visible(10, 3, true)
+            .map(ToString::to_string)
             .collect();
         assert_eq!(anchored, earlier);
         transcript.follow();
-        assert!(transcript.visible(10, 3).any(|(_, text)| text == "five"));
+        assert!(
+            transcript
+                .visible(10, 3, true)
+                .any(|line| line.to_string() == "five")
+        );
+    }
+
+    #[test]
+    fn reply_renders_markdown_while_streaming_and_after_finalizing() {
+        let mut transcript = Transcript::default();
+        transcript.text("# Title\n\nRun `cargo");
+        let mid: Vec<_> = transcript
+            .visible(40, 10, true)
+            .map(ToString::to_string)
+            .collect();
+        assert!(mid.iter().any(|line| line == "rpi"));
+        assert!(mid.iter().any(|line| line == "# Title"));
+        assert!(mid.iter().any(|line| line.contains("Run `cargo")));
+
+        transcript.text(" test` now.\n");
+        transcript.end_reply();
+        let done: Vec<_> = transcript.visible(40, 10, true).cloned().collect();
+        let code_line = done
+            .iter()
+            .find(|line| line.to_string() == "Run cargo test now.")
+            .expect("rendered inline code line");
+        assert!(
+            code_line
+                .spans
+                .iter()
+                .any(|span| span.content == "cargo test" && span.style.fg == Some(Color::Cyan))
+        );
     }
 }

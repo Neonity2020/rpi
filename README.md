@@ -28,7 +28,7 @@ See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals o
 - **Context governance**: ASCII + CJK-aware token budgeting, automatic Tier-1 pruning of stale tool outputs and Tier-2 conversation compaction before overflowing the model's context window, plus manual `/context` and `/compact`.
 - **Built-in coding tools**: `read`, `write`, `edit`, `ls`, `grep`, `find`, and `bash`, with argument validation, panic containment, and Unix process-group reaping on timeout or `Ctrl+C`.
 - **Resumable transcripts**: every message, tool call/result, and compaction checkpoint is appended to `~/.rpi/sessions/<cwd-slug>/<unix-millis>.jsonl` and can be listed or resumed with `--resume`, `--session <ID>`, `/sessions`, and `/resume`.
-- **Interactive & scriptable**: full-screen TUI, streaming REPL, and one-shot mode with answers on stdout and diagnostics on stderr.
+- **Interactive, scriptable & embeddable**: full-screen TUI, streaming REPL, one-shot mode (stdout/stderr split), and JSON-RPC 2.0 stdio server (`--mode rpc`) for editors and orchestrators.
 
 ## Installation
 
@@ -145,6 +145,7 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 | `RPI_TEMPERATURE` | Sampling temperature in `0.0..=2.0` (default `0.2`) |
 | `RPI_TIMEOUT_SECS` | HTTP response/read timeout in seconds, clamped `1..=3600` (default `300`) |
 | `RPI_MAX_RETRIES` | Transient HTTP/network retry attempts, clamped `0..=5` (default `2`) |
+| `RPI_MAX_STEPS` | Max provider round-trips per user turn, clamped `1..=200` (default `32`) |
 | `RPI_CONTEXT_WINDOW` | Override model context window in tokens (alias: `RPI_CONTEXT_TOKENS`; min `4096`) |
 | `RPI_AUTO_COMPACT` | `true`/`false` (default `true`); automatically prune/compact old turns near the context limit |
 | `RPI_LOAD_CONVENTIONS` | `true`/`false` (default `true`); load `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` |
@@ -179,7 +180,9 @@ Each file is capped at `32 KiB` and the combined section at `64 KiB`. Pass `--no
 rpi                                     # full-screen TUI in a terminal
 rpi --repl                              # line-based interactive REPL
 rpi --tui                               # explicitly require a full-screen TUI
+rpi --mode rpc                          # JSON-RPC 2.0 stdio server (see docs/rpc.md)
 rpi -p "summarise src/lib.rs"           # one-shot mode, answer on stdout
+rpi -p --output-format json "summarise" # one-shot mode, structured JSON on stdout
 rpi -r                                  # resume the latest session for this directory
 rpi --session 174                       # resume a session by ID or unique prefix
 rpi --approval ask                      # confirm before write, edit, or bash
@@ -265,7 +268,7 @@ without blocking the next turn.
 - **Self-correcting tool errors**: invalid arguments, missing files, or ambiguous edits return structured `is_error: true` tool results so the model can recover without aborting the turn.
 - **Panic containment**: `ToolRegistry::run` wraps tool execution in `catch_unwind` and converts panics into tool errors.
 - **Bounded outputs**: every tool result is clipped head-and-tail to `32 KiB` (`MAX_TOOL_OUTPUT`) before reaching the model.
-- **Safe search & edits**: `grep` and `find` skip `.git`, `node_modules`, `target`, and other build directories, ignore symlinks (preventing cycles), and skip binary files; `edit` enforces strict UTF-8 so non-UTF-8 files are never silently corrupted.
+- **Safe search & edits**: `grep` and `find` respect `.gitignore` rules, skip `.git`, `node_modules`, `target`, and other build directories, ignore symlinks (preventing cycles), and skip binary files; `edit` enforces strict UTF-8 so non-UTF-8 files are never silently corrupted.
 - **Deadlock-free & interruptible shell execution**: `bash` drains stdout and stderr concurrently on background threads, polls `Ctrl+C` cancellation while running, and on Unix places commands in their own `process_group(0)` so timeout or cancellation kills the entire process tree (`SIGKILL` on `-pid`).
 - **Approval & undo safety**: `read-only` strips mutating tools from both schemas and runtime execution; `ask` prompts before `write`/`edit`/`bash` with inline diffs and disables `[a]lways` for high-risk actions (outside-`cwd` paths or destructive shell commands); `/undo` verifies FNV-1a hashes so external edits are never silently overwritten.
 - **Transient failure resilience**: HTTP `429`/`500`/`502`/`503`/`529` responses and transient I/O errors are retried with bounded exponential backoff (honoring `Retry-After` up to 30s and `Ctrl+C`) when no response tokens have been emitted yet.

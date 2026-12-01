@@ -25,6 +25,7 @@ pub struct Cli {
     pub env_file: Option<String>,
     pub approval: Option<String>,
     pub session: Option<String>,
+    pub output_format: Option<String>,
     pub prompt: Vec<String>,
 }
 
@@ -50,6 +51,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
             "-m" | "--model" => cli.model = Some(next_value(&mut args, &arg)?),
             "--provider" => cli.provider = Some(next_value(&mut args, &arg)?),
             "--env-file" => cli.env_file = Some(next_value(&mut args, &arg)?),
+            "--output-format" => cli.output_format = Some(next_value(&mut args, &arg)?),
             "--" => {
                 cli.prompt.extend(args);
                 break;
@@ -63,6 +65,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
                         "--env-file" => &mut cli.env_file,
                         "--approval" => &mut cli.approval,
                         "--session" => &mut cli.session,
+                        "--output-format" => &mut cli.output_format,
                         _ => {
                             return Err(Error::Config(format!(
                                 "unknown option '{other}' (see --help)"
@@ -123,6 +126,21 @@ pub fn validate_cli_conflicts(cli: &Cli) -> Result<()> {
             "cannot combine --resume with --session; specify only one".to_string(),
         ));
     }
+    if let Some(format) = cli.output_format.as_deref() {
+        match format {
+            "text" | "json" => {}
+            other => {
+                return Err(Error::Config(format!(
+                    "unknown output format '{other}' (expected 'text' or 'json')"
+                )));
+            }
+        }
+        if cli.mode.is_some() || cli.tui || cli.repl {
+            return Err(Error::Config(
+                "--output-format can only be used in one-shot print mode".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -177,6 +195,7 @@ OPTIONS:
         --yes                  alias for --approval auto
         --no-conventions       skip loading AGENTS.md / .rpi/rules.md / CLAUDE.md
         --no-color             disable ANSI colours
+        --output-format <FMT>  text | json (for one-shot mode, default text)
     -h, --help                 show this help
     -V, --version              print the version
 
@@ -190,6 +209,7 @@ CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
     RPI_TEMPERATURE       default 0.2
     RPI_TIMEOUT_SECS      HTTP read timeout, default 300
     RPI_MAX_RETRIES       retries on transient 429/5xx/network errors, default 2
+    RPI_MAX_STEPS         max provider round-trips per turn (1..=200), default 32
     RPI_APPROVAL          auto | ask | read-only, default auto
     RPI_CONTEXT_WINDOW    override model context window size (alias: RPI_CONTEXT_TOKENS)
     RPI_AUTO_COMPACT      true/false, default true
@@ -346,5 +366,18 @@ mod tests {
         for args in [&["--repl", "--resume"][..], &["--tui", "--session", "123"]] {
             assert!(validate_cli_conflicts(&parse(args).unwrap()).is_ok());
         }
+    }
+
+    #[test]
+    fn validates_output_format_flag() {
+        let ok = parse(&["--output-format=json", "-p", "hi"]).unwrap();
+        assert_eq!(ok.output_format.as_deref(), Some("json"));
+        assert!(validate_cli_conflicts(&ok).is_ok());
+
+        let bad = parse(&["--output-format", "yaml", "-p", "hi"]).unwrap();
+        assert!(validate_cli_conflicts(&bad).is_err());
+
+        let conflict = parse(&["--output-format", "json", "--tui"]).unwrap();
+        assert!(validate_cli_conflicts(&conflict).is_err());
     }
 }

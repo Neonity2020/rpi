@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::transcript::{Kind, clean, line_ranges, one_line, wrapped};
+use super::transcript::{clean, line_ranges, one_line, wrapped};
 use super::{PendingApproval, State};
 
 pub(super) fn draw(frame: &mut Frame<'_>, state: &mut State) {
@@ -28,20 +28,39 @@ pub(super) fn draw(frame: &mut Frame<'_>, state: &mut State) {
         row(area, 0),
     );
 
+    let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let phase = if state.model_picker.is_some() {
-        "Choosing model"
+        "Choosing model".to_string()
     } else if state.pending.is_some() {
-        "Awaiting approval"
+        "Awaiting approval".to_string()
     } else if state.cancelling {
-        "Cancelling"
+        "Cancelling".to_string()
     } else if state.busy {
-        "Working"
+        let frame_icon = spinner[state.tick % spinner.len()];
+        let elapsed = state
+            .turn_started
+            .map(|started| format!(" {:.1}s", started.elapsed().as_secs_f64()))
+            .unwrap_or_default();
+        format!("Working {frame_icon}{elapsed}")
     } else {
-        "Ready"
+        "Ready".to_string()
+    };
+    let metrics = if state.total_tokens > 0 || state.context_pct >= 0.1 {
+        format!(
+            "  ·  {:.0}% ctx  {} tok",
+            state.context_pct,
+            format_tokens(state.total_tokens)
+        )
+    } else {
+        String::new()
     };
     frame.render_widget(
         Line::styled(
-            format!(" {}  ·  {}  ·  {phase}", one_line(&state.model), state.mode),
+            format!(
+                " {}  ·  {}  ·  {phase}{metrics}",
+                one_line(&state.model),
+                state.mode
+            ),
             faint,
         ),
         row(area, area.height - 1),
@@ -85,18 +104,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, state: &mut State) {
         .visible(
             usize::from(transcript.width),
             usize::from(transcript.height),
+            state.color,
         )
-        .map(|(kind, text)| {
-            Line::styled(
-                text,
-                match kind {
-                    Kind::User => accent,
-                    Kind::Reply => Style::default(),
-                    Kind::Tool => tool_style,
-                    Kind::Notice => faint,
-                },
-            )
-        })
+        .cloned()
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(lines), transcript);
 
@@ -234,5 +244,27 @@ fn color(enabled: bool, color: Color) -> Style {
         Style::default().fg(color)
     } else {
         Style::default()
+    }
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_token_counts_compactly() {
+        assert_eq!(format_tokens(420), "420");
+        assert_eq!(format_tokens(4_500), "4.5k");
+        assert_eq!(format_tokens(1_250_000), "1.2M");
     }
 }
