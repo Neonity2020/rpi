@@ -21,11 +21,16 @@ pub fn default_base_url(provider: &str) -> &'static str {
 
 /// Default model id for a provider, if one is safe to assume.
 pub fn default_model(provider: &str) -> Option<&'static str> {
+    suggested_models(provider).first().copied()
+}
+
+/// Model ids offered by the model picker for a provider (default first).
+pub fn suggested_models(provider: &str) -> &'static [&'static str] {
     match provider {
-        PROVIDER_OPENAI => Some("gpt-4o-mini"),
-        PROVIDER_MIMO => Some("mimo-v2.6-pro"),
-        PROVIDER_DEEPSEEK => Some("deepseek-chat"),
-        _ => None,
+        PROVIDER_OPENAI => &["gpt-4o-mini"],
+        PROVIDER_MIMO => &["mimo-v2.6-pro", "mimo-v2.6-flash"],
+        PROVIDER_DEEPSEEK => &["deepseek-chat"],
+        _ => &[],
     }
 }
 

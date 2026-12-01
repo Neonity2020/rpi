@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 pub use env::{config_file_path, home_dir, load_dotenv};
 pub use presets::{
     PROVIDER_ANTHROPIC, PROVIDER_DEEPSEEK, PROVIDER_MIMO, PROVIDER_OPENAI, default_base_url,
-    default_model,
+    default_model, suggested_models,
 };
 
 /// Runtime configuration for one `rpi` process.

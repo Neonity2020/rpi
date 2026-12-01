@@ -281,6 +281,32 @@ fn context_conventions_and_compact_commands_work() {
 }
 
 #[test]
+fn model_picker_offers_mimo_models() {
+    let ws = temp_workspace("picker-mimo");
+    let config = Config {
+        provider: "openai".into(),
+        model: "gpt-4o-mini".into(),
+        ..Config::default()
+    };
+    let agent = Agent::new(
+        std::sync::Arc::new(DummyProvider),
+        ToolRegistry::builtin(false),
+        AgentSettings::from_config(&config, ws.path()),
+        ToolContext::new(ws.path(), false),
+    );
+    let repl_config = super::commands::ReplConfig::new(&config);
+    let models = repl_config.models(&agent);
+    assert!(
+        models.contains(&"mimo mimo-v2.6-pro".to_string()),
+        "{models:?}"
+    );
+    assert!(
+        models.contains(&"mimo mimo-v2.6-flash".to_string()),
+        "{models:?}"
+    );
+}
+
+#[test]
 fn model_switch_refreshes_inferred_context_window_only_when_unpinned() {
     let ws = temp_workspace("interactive-model-window");
     let sessions_dir = ws.path().join("sessions");
