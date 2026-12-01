@@ -3,7 +3,7 @@
 A small, readable AI coding agent for the terminal, written from scratch in Rust. `rpi` streams answers from an LLM, executes local tools in your working directory (files, search, shell), and persists every turn to an append-only JSONL transcript.
 
 ```text
-$ rpi
+$ rpi --repl
 rpi 0.2.0 — gpt-4o-mini via openai
 cwd /Users/me/project   tools read, write, edit, ls, grep, find, bash
 session /Users/me/.rpi/sessions/Users-me-project/1796040835575.jsonl
@@ -22,7 +22,7 @@ See [CONTRIBUTION.md](CONTRIBUTION.md) if you want to understand the internals o
 ## Features
 
 - **Self-contained**: synchronous Rust runtime with TLS via `rustls` and no OpenSSL system dependency.
-- **Multi-provider streaming & retries**: speaks OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, and Xiaomi MiMo Token Plan over SSE, with automatic non-streaming JSON fallback and cancel-aware exponential backoff (`429`/`5xx`/transient I/O errors).
+- **Multi-provider streaming & retries**: speaks OpenAI Chat Completions (plus compatible gateways and local servers), Anthropic Messages, Xiaomi MiMo Token Plan, and DeepSeek over SSE, with automatic non-streaming JSON fallback and cancel-aware exponential backoff (`429`/`5xx`/transient I/O errors).
 - **Approval modes & change visibility**: `auto`, `ask` (interactive confirmation with high-risk re-prompting), and `read-only` modes, inline colored unified diffs on `write`/`edit`, and a session `/undo` stack guarded against external modifications.
 - **Project conventions loading**: automatically discovers `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` from `~/.rpi/` and the repository root down to `cwd` (with per-file/total caps and `--no-conventions` opt-out).
 - **Context governance**: ASCII + CJK-aware token budgeting, automatic Tier-1 pruning of stale tool outputs and Tier-2 conversation compaction before overflowing the model's context window, plus manual `/context` and `/compact`.
@@ -51,7 +51,7 @@ Precedence (highest to lowest):
 4. **Config file** (`$RPI_CONFIG` or `~/.rpi/config.json`)
 5. **Built-in defaults**
 
-> Provider-specific API key fallbacks (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XIAOMI_TOKEN_PLAN_CN_API_KEY`, `MIMO_API_KEY`) are resolved **after** CLI `--provider` overrides are applied, so passing `--provider anthropic` selects `ANTHROPIC_API_KEY` even if `OPENAI_API_KEY` is also exported.
+> Provider-specific API key fallbacks (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XIAOMI_TOKEN_PLAN_CN_API_KEY`, `MIMO_API_KEY`, `DEEPSEEK_API_KEY`) are resolved **after** CLI `--provider` overrides are applied, so passing `--provider anthropic` selects `ANTHROPIC_API_KEY` even if `OPENAI_API_KEY` is also exported.
 
 ### `.env` (recommended)
 
@@ -96,6 +96,17 @@ RPI_API_KEY=tp-...                 # Token Plan key (tp-/ttp-), not an sk- pay-a
 
 `mimo` resolves to `https://token-plan-cn.xiaomimimo.com/v1` and `mimo-v2.6-pro` over the OpenAI-compatible protocol. `XIAOMI_TOKEN_PLAN_CN_API_KEY` and `MIMO_API_KEY` are also accepted as key fallbacks.
 
+**DeepSeek**:
+
+```ini
+# .env
+RPI_PROVIDER=deepseek
+RPI_API_KEY=sk-...
+# RPI_MODEL=deepseek-reasoner     # optional: defaults to deepseek-chat
+```
+
+`deepseek` resolves to `https://api.deepseek.com/v1` and `deepseek-chat` over the OpenAI-compatible protocol; `deepseek-reasoner` reasoning output streams as thinking text. `DEEPSEEK_API_KEY` is also accepted as a key fallback.
+
 **Local models (Ollama / LM Studio)**:
 
 ```bash
@@ -125,7 +136,7 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 
 | Variable | Description |
 |---|---|
-| `RPI_PROVIDER` | `openai` (any OpenAI-compatible API), `anthropic`, or `mimo` |
+| `RPI_PROVIDER` | `openai` (any OpenAI-compatible API), `anthropic`, `mimo`, or `deepseek` |
 | `RPI_MODEL` | Model identifier passed verbatim to the provider |
 | `RPI_BASE_URL` | API root **including** the version segment (e.g. `http://localhost:11434/v1`) |
 | `RPI_API_KEY` | API key for the active provider |
@@ -143,7 +154,7 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 | `RPI_CONFIG` | Alternate JSON config file path (overrides `~/.rpi/config.json`) |
 | `NO_COLOR` | Disable ANSI colors when set |
 
-Fallback key lookup when `RPI_API_KEY` and `config.json` `api_key` are unset: `OPENAI_API_KEY` (`openai`), `ANTHROPIC_API_KEY` (`anthropic`), `XIAOMI_TOKEN_PLAN_CN_API_KEY` then `MIMO_API_KEY` (`mimo`).
+Fallback key lookup when `RPI_API_KEY` and `config.json` `api_key` are unset: `OPENAI_API_KEY` (`openai`), `ANTHROPIC_API_KEY` (`anthropic`), `XIAOMI_TOKEN_PLAN_CN_API_KEY` then `MIMO_API_KEY` (`mimo`), `DEEPSEEK_API_KEY` (`deepseek`).
 
 ### Project Conventions
 
@@ -165,9 +176,9 @@ Each file is capped at `32 KiB` and the combined section at `64 KiB`. Pass `--no
 ## Usage
 
 ```bash
-rpi                                     # interactive REPL (default)
-rpi --tui                               # full-screen interactive mode
-rpi --tui --resume                      # reopen the latest saved conversation
+rpi                                     # full-screen TUI in a terminal
+rpi --repl                              # line-based interactive REPL
+rpi --tui                               # explicitly require a full-screen TUI
 rpi -p "summarise src/lib.rs"           # one-shot mode, answer on stdout
 rpi -r                                  # resume the latest session for this directory
 rpi --session 174                       # resume a session by ID or unique prefix
@@ -185,7 +196,9 @@ All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--se
 
 ### Full-screen TUI
 
-Run `rpi --tui` in a terminal. Enter submits the prompt. Alt+Enter inserts a newline, and multiline paste stays in the draft until you send it. Type `/` to filter commands, use ↑/↓ to select one, and press Tab to complete it.
+Run `rpi` in a terminal. Enter submits the prompt. Alt+Enter inserts a newline, and multiline paste stays in the draft until you send it. Type `/` to filter commands, use ↑/↓ to select one, and press Tab to complete it.
+
+Use `rpi --repl` for the line-based interface. When stdin or stdout is redirected, an invocation without a prompt uses the line-based interface automatically. `--tui` requires both streams to be connected to a terminal.
 
 Page Up and Page Down scroll the transcript. Ctrl+End follows live output again. F2 toggles details for the latest tool call above the bottom of the viewport. With `--approval ask`, the approval panel shows the tool arguments, warnings, and any diff. Use `y` to allow once, `a` to allow for the session when offered, `n` to deny, and Esc to cancel.
 
@@ -196,9 +209,9 @@ Ctrl+C cancels an active turn and keeps its next-prompt draft. With an empty pro
 | Command | Action |
 |---|---|
 | `/help` (`/?`) | Show REPL commands and keybindings |
-| `/model` | Show the active provider, model, and switch syntax |
+| `/model` | Open the interactive model picker |
 | `/model <model>` | Switch models on the active provider |
-| `/model <provider> <model>` | Switch provider and model. Supported providers are `openai`, `anthropic`, and `mimo`. |
+| `/model <provider> <model>` | Switch provider and model. Supported providers are `openai`, `anthropic`, `mimo`, and `deepseek`. |
 | `/approval [mode]` (`/mode`) | Show or switch approval mode (`read-only`, `ask`, `auto`) |
 | `/undo [n] [--force] \| drop` | Roll back the last `n` (default `1`) file `write`/`edit` changes or drop the top entry |
 | `/tools` | List active tools under the current approval mode |
@@ -214,7 +227,9 @@ Ctrl+C cancels an active turn and keeps its next-prompt draft. With an empty pro
 | `/clear` | Reset conversation state, undo history, and start a new session file |
 | `/exit` (`/quit`, `/q`) | Exit `rpi` |
 
-For example, `/model anthropic claude-sonnet-4-5` switches to Anthropic in the current conversation. The new provider receives the conversation history on the next prompt. The startup provider keeps its configured endpoint and API key. Other providers use their default endpoints and provider-specific environment keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `XIAOMI_TOKEN_PLAN_CN_API_KEY` / `MIMO_API_KEY`).
+The picker lists the current model, recent selections in this session, the startup model, and built-in defaults. Use ↑/↓ to select, Enter to apply, or Esc to close. Choose **Enter a model ID…** for any other model.
+
+For example, `/model anthropic claude-sonnet-4-5` switches to Anthropic in the current conversation. The new provider receives the conversation history on the next prompt. The startup provider keeps its configured endpoint and API key. Other providers use their default endpoints and provider-specific environment keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XIAOMI_TOKEN_PLAN_CN_API_KEY` / `MIMO_API_KEY`, or `DEEPSEEK_API_KEY`).
 
 `Ctrl+C` has two distinct jobs:
 

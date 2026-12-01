@@ -15,7 +15,7 @@ main.rs
 ```
 
 - **`src/core/`** — Provider-neutral data structures (`Message`, `ContentBlock`, `Usage`), flat `Error`/`Result`, and LCS diff / FNV-1a hashing utilities. No HTTP or terminal I/O.
-- **`src/config/`** — Multi-source configuration loading (CLI > env > `.env` > `config.json` > defaults), provider presets (`openai`, `anthropic`, `mimo`), and repository convention discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`).
+- **`src/config/`** — Multi-source configuration loading (CLI > env > `.env` > `config.json` > defaults), provider presets (`openai`, `anthropic`, `mimo`, `deepseek`), and repository convention discovery (`AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, `CLAUDE.md`).
 - **`src/provider/`** — Wire adapters (`OpenAiProvider`, `AnthropicProvider`), shared WHATWG SSE parser, and retryable transport error classification.
 - **`src/tools/`** — `Tool` trait, panic-safe `ToolRegistry`, and built-in filesystem (`read`, `write`, `edit`, `ls`), search (`grep`, `find`), and shell (`bash`) tools.
 - **`src/runtime/`** — `Agent` synchronous turn loop, transient retry backoff, approval gating, `/undo` stack, 3-tier context governance, and append-only JSONL session storage.

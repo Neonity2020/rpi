@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 pub struct Cli {
     pub print: bool,
     pub tui: bool,
+    pub repl: bool,
     pub resume: bool,
     pub no_color: bool,
     pub no_conventions: bool,
@@ -36,6 +37,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
             "-V" | "--version" => cli.version = true,
             "-p" | "--print" => cli.print = true,
             "--tui" => cli.tui = true,
+            "--repl" => cli.repl = true,
             "--resume" | "-r" => cli.resume = true,
             "--session" => cli.session = Some(next_value(&mut args, &arg)?),
             "--no-color" => cli.no_color = true,
@@ -92,10 +94,14 @@ fn next_value(
 
 /// Reject mutually exclusive CLI flags.
 pub fn validate_cli_conflicts(cli: &Cli) -> Result<()> {
-    if cli.tui && (cli.print || !cli.prompt.is_empty()) {
-        return Err(Error::Config(
-            "--tui requires an interactive session without a command-line prompt".into(),
-        ));
+    if cli.tui && cli.repl {
+        return Err(Error::Config("cannot combine --tui with --repl".into()));
+    }
+    if (cli.tui || cli.repl) && (cli.print || !cli.prompt.is_empty()) {
+        let flag = if cli.tui { "--tui" } else { "--repl" };
+        return Err(Error::Config(format!(
+            "{flag} requires an interactive session without a command-line prompt"
+        )));
     }
     if cli.resume && cli.session.is_some() {
         return Err(Error::Config(
@@ -136,7 +142,7 @@ pub const HELP: &str = "\
 rpi — a small, readable AI coding agent
 
 USAGE:
-    rpi                        interactive session in the current directory
+    rpi                        full-screen session in an interactive terminal
     rpi -p \"<prompt>\"          one-shot answer on stdout
     rpi --resume               continue the latest session for this directory
 
@@ -144,9 +150,10 @@ OPTIONS:
     -p, --print                one-shot mode (also implied by a bare prompt)
     -r, --resume               resume the most recent session for this directory
         --session <ID>         resume a specific session (exact id or unique prefix)
-        --tui                  open the full-screen terminal interface
+        --tui                  explicitly require the full-screen interface
+        --repl                 use the line-based interactive interface
     -m, --model <MODEL>        model id (overrides config/env)
-        --provider <NAME>      openai | anthropic | mimo
+        --provider <NAME>      openai | anthropic | mimo | deepseek
         --env-file <PATH>      load variables from this file instead of ./.env
         --approval <MODE>      auto | ask | read-only (default auto)
         --read-only            alias for --approval read-only
@@ -157,7 +164,7 @@ OPTIONS:
     -V, --version              print the version
 
 CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
-    RPI_PROVIDER          openai | anthropic | mimo
+    RPI_PROVIDER          openai | anthropic | mimo | deepseek
                           (mimo = Xiaomi MiMo Token Plan, China cluster)
     RPI_MODEL             model id
     RPI_BASE_URL          API root including the version, e.g. http://localhost:11434/v1
@@ -176,7 +183,7 @@ CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
     RPI_CONFIG            alternate config file path
 
     Fallback keys: OPENAI_API_KEY (openai), ANTHROPIC_API_KEY (anthropic),
-    XIAOMI_TOKEN_PLAN_CN_API_KEY or MIMO_API_KEY (mimo).
+    XIAOMI_TOKEN_PLAN_CN_API_KEY or MIMO_API_KEY (mimo), DEEPSEEK_API_KEY (deepseek).
 
 DOTENV:
     rpi reads the nearest .env walking up from the working directory, then
@@ -187,6 +194,7 @@ EXAMPLES:
     RPI_API_KEY=sk-... rpi
     rpi --provider anthropic -m claude-sonnet-4-5
     RPI_BASE_URL=http://localhost:11434/v1 RPI_MODEL=qwen3 rpi   # Ollama
+    rpi --provider deepseek -m deepseek-reasoner
 
     # MiMo Token Plan via .env:
     #   RPI_PROVIDER=mimo
@@ -199,7 +207,7 @@ SESSIONS:
     Inside the REPL: /help, /model, /approval, /undo, /tools, /session,
     /sessions, /resume, /usage, /context, /compact, /conventions, /system,
     /config, /clear, /exit.
-    Use /model <model> or /model <provider> <model> to switch in place.
+    Use /model to open the model picker, or /model <model> to switch directly.
 ";
 
 #[cfg(test)]
@@ -307,5 +315,19 @@ mod tests {
             err.contains("cannot combine --resume with --session"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn explicit_interactive_modes_are_exclusive() {
+        for args in [
+            &["--tui", "--repl"][..],
+            &["--repl", "-p", "hello"],
+            &["--tui", "hello"],
+        ] {
+            assert!(validate_cli_conflicts(&parse(args).unwrap()).is_err());
+        }
+        for args in [&["--repl", "--resume"][..], &["--tui", "--session", "123"]] {
+            assert!(validate_cli_conflicts(&parse(args).unwrap()).is_ok());
+        }
     }
 }

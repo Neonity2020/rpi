@@ -12,6 +12,9 @@ use serde_json::Value;
 use crate::approval::{ApprovalDecision, ApprovalRequest};
 use crate::tools::ToolOutcome;
 
+pub(super) const MODEL_USAGE: &str =
+    "usage: /model [<model> | <provider> <model>] (openai, anthropic, mimo, deepseek)";
+
 /// What the agent reports while working.
 pub trait Ui {
     /// A turn or explicit compaction is starting after cancellation was reset.
@@ -35,10 +38,23 @@ pub trait Ui {
     /// Informational line (commands, warnings, summaries).
     fn on_notice(&mut self, _message: &str) {}
 
+    /// Choose a model for this session. The first item is the current model.
+    fn pick_model(&mut self, models: &[String]) -> Option<String> {
+        show_model_usage(self, models);
+        None
+    }
+
     /// Prompt the user to approve a mutating tool call when `approval = ask`.
     fn confirm_tool(&mut self, _request: &ApprovalRequest) -> ApprovalDecision {
         ApprovalDecision::Deny(Some("interactive confirmation unavailable".to_string()))
     }
+}
+
+fn show_model_usage(ui: &mut (impl Ui + ?Sized), models: &[String]) {
+    if let Some((provider, model)) = models.first().and_then(|item| item.split_once(' ')) {
+        ui.on_notice(&format!("model: {model} via {provider}"));
+    }
+    ui.on_notice(MODEL_USAGE);
 }
 
 /// ANSI styling that degrades to plain text when colours are unwanted.
@@ -135,6 +151,21 @@ impl StreamUi {
 }
 
 impl Ui for StreamUi {
+    fn pick_model(&mut self, models: &[String]) -> Option<String> {
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            show_model_usage(self, models);
+            return None;
+        }
+        match crate::cli::tui::pick_model(models, self.style.color) {
+            Ok(selected) => selected,
+            Err(error) => {
+                self.on_notice(&format!("model picker unavailable: {error}"));
+                show_model_usage(self, models);
+                None
+            }
+        }
+    }
+
     fn on_text(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;

@@ -52,10 +52,13 @@ def expect_exit(session: Session) -> None:
 
 
 def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
-    session = Session(binary, str(work), str(home), base_url, "--tui", "--approval", "ask")
+    session = Session(binary, str(work), str(home), base_url)
     try:
         expect(session, "Ready")
         assert b"\x1b[?1049h" in session.out, "alternate screen was not enabled"
+        session.send(b"/approval ask\r")
+        expect(session, "approval mode set to ask")
+        session.drain(0.25)
         session.send(b"read hello.txt\r")
         expect(session, "Working")
         session.send(b"\x03")
@@ -83,7 +86,7 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
 
         offset = len(session.text())
         session.send(b"write hello.txt\r")
-        expect(session, "Tool approval", offset)
+        expect(session, "Awaiting approval", offset)
         assert (work / "hello.txt").read_text() == "fixture"
         session.send(b"y")
         wait_for_session(session, lambda: Path(paths[0]).read_text().count(MOCK_ANSWER) == 2)
@@ -91,7 +94,7 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
 
         offset = len(session.text())
         session.send(b"write outside\r")
-        expect(session, "High-risk approval", offset)
+        expect(session, "Awaiting approval", offset)
         session.send(b"a")
         session.drain(0.25)
         assert not (work.parent / "outside.txt").exists()
@@ -105,6 +108,7 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
         session.send(b"\t\r")
         expect(session, "window:", offset)
         session.drain(0.2)
+        verify_model_picker(session, b"\r")
         session.send(b"/exit\r")
         expect_exit(session)
         assert b"\x1b[?1049l" in session.out, "alternate screen was not restored"
@@ -114,7 +118,7 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
     # An empty legacy transcript must not shadow the populated conversation.
     empty = Path(paths[0]).with_name("9999999999999.jsonl")
     empty.write_text('{"type":"header","model":"mock"}\n')
-    resumed = Session(binary, str(work), str(home), base_url, "--tui", "--resume")
+    resumed = Session(binary, str(work), str(home), base_url, "--resume")
     try:
         expect(resumed, MOCK_ANSWER)
         resumed.send(b"\x04")
@@ -122,6 +126,38 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
     finally:
         resumed.close()
     assert len(session_files(str(home))) == 2
+
+
+def verify_model_picker(session: Session, enter: bytes) -> None:
+    offset = len(session.text())
+    session.send(b"/model" + enter)
+    expect(session, "Select model", offset)
+    expect(session, "mock-model (current)", offset)
+    session.send(b"\x1b")
+    session.drain(0.3)
+
+    offset = len(session.text())
+    session.send(b"/model" + enter)
+    expect(session, "Select model", offset)
+    session.send(b"\x1b[B\r")
+    expect(session, "switched to gpt-4o-mini", offset)
+    session.drain(0.3)
+
+    offset = len(session.text())
+    session.send(b"/model" + enter)
+    expect(session, "Select model", offset)
+    session.send(b"\x1b[F\r")
+    expect(session, "Esc Back", offset)
+    session.send(b"openai custom-model\r")
+    if enter == b"\r":
+        expect(session, "Ready", offset)
+        offset = len(session.text())
+        # Force a full repaint to read the model from the status bar.
+        fcntl.ioctl(session.master, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 90, 0, 0))
+        expect(session, "custom-model · ask · Ready", offset)
+    else:
+        expect(session, "switched to custom-model", offset)
+    session.drain(0.3)
 
 
 def main() -> int:
@@ -136,7 +172,16 @@ def main() -> int:
             work.mkdir()
             home.mkdir()
             (work / "hello.txt").write_text("fixture")
-            verify(os.path.abspath(args.bin), work, home, base_url)
+            binary = os.path.abspath(args.bin)
+            verify(binary, work, home, base_url)
+            repl = Session(binary, str(work), str(home), base_url, "--repl")
+            try:
+                expect(repl, "rpi>")
+                verify_model_picker(repl, b"\n")
+                repl.send(b"\x04")
+                expect_exit(repl)
+            finally:
+                repl.close()
     finally:
         mock.kill()
         mock.wait(timeout=5)

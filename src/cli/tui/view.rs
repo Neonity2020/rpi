@@ -28,7 +28,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, state: &mut State) {
         row(area, 0),
     );
 
-    let phase = if state.pending.is_some() {
+    let phase = if state.model_picker.is_some() {
+        "Choosing model"
+    } else if state.pending.is_some() {
         "Awaiting approval"
     } else if state.cancelling {
         "Cancelling"
@@ -132,7 +134,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, state: &mut State) {
         .title(title)
         .border_style(accent);
     frame.render_widget(Paragraph::new(input_lines).block(input_box), input_area);
-    if let Some(pending) = &mut state.pending {
+    if let Some((picker, _)) = &state.model_picker {
+        picker.draw(frame, accent);
+    } else if let Some(pending) = &mut state.pending {
         approval(frame, area, pending, tool_style);
     } else {
         frame.set_cursor_position((

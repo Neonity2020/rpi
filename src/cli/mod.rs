@@ -41,7 +41,8 @@ pub fn run() -> Result<()> {
     }
 
     validate_cli_conflicts(&cli)?;
-    if cli.tui && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if cli.tui && !terminal {
         return Err(Error::Config(
             "--tui requires an interactive terminal on stdin and stdout".into(),
         ));
@@ -68,6 +69,7 @@ pub fn run() -> Result<()> {
         let env_hint = match config.provider.as_str() {
             config::PROVIDER_ANTHROPIC => "RPI_API_KEY or ANTHROPIC_API_KEY",
             config::PROVIDER_MIMO => "RPI_API_KEY, XIAOMI_TOKEN_PLAN_CN_API_KEY, or MIMO_API_KEY",
+            config::PROVIDER_DEEPSEEK => "RPI_API_KEY or DEEPSEEK_API_KEY",
             _ => "RPI_API_KEY or OPENAI_API_KEY",
         };
         eprintln!(
@@ -85,8 +87,7 @@ pub fn run() -> Result<()> {
 
     // Ctrl+C must interrupt the in-flight request instead of killing rpi. The
     // handler only flips an atomic flag; the agent loop polls it every 25ms.
-    // At the prompt, rustyline reads Ctrl+C as a key press, so this handler is
-    // not involved in the double-press quit path.
+    // The interactive frontends handle Ctrl+C key presses at the prompt.
     let cancel = agent.cancel_handle();
     if let Err(error) = ctrlc::set_handler(move || cancel.store(true, Ordering::SeqCst)) {
         eprintln!("rpi: warning: cannot install Ctrl+C handler: {error}");
@@ -111,7 +112,7 @@ pub fn run() -> Result<()> {
     if interactive_mode {
         let persisted = agent.messages().len();
         let mut conversation = conversation::Conversation::new(cwd, existing_session, persisted)?;
-        if cli.tui {
+        if terminal && !cli.repl {
             return tui::run(agent, conversation, config, style.color);
         }
         return repl::run_interactive(

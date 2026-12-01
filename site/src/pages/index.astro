@@ -9,7 +9,7 @@ const features = [
   },
   {
     title: 'Streaming, retries & Ctrl+C',
-    body: 'OpenAI Chat Completions, Anthropic Messages, and Xiaomi MiMo over SSE with non-streaming fallback, transient 429/5xx/stream retries, and instant Ctrl+C process-group reaping.',
+    body: 'OpenAI Chat Completions, Anthropic Messages, Xiaomi MiMo, and DeepSeek over SSE with non-streaming fallback, transient 429/5xx/stream retries, and instant Ctrl+C process-group reaping.',
     tag: 'resilience',
   },
   {
@@ -139,6 +139,7 @@ const tools = [
         <span>OpenAI</span><span class="sep">·</span>
         <span>Anthropic</span><span class="sep">·</span>
         <span>Xiaomi MiMo</span><span class="sep">·</span>
+        <span>DeepSeek</span><span class="sep">·</span>
         <span>Ollama</span><span class="sep">·</span>
         <span>LM Studio</span><span class="sep">·</span>
         <span>any OpenAI-compatible gateway</span>
@@ -238,7 +239,7 @@ const tools = [
             <div>
               <h3>Run</h3>
               <p class="muted">Drop into the REPL, or script it with one-shot mode.</p>
-              <pre><code><span class="dim">$</span> rpi                          <span class="dim"># interactive REPL</span>
+              <pre><code><span class="dim">$</span> rpi                          <span class="dim"># full-screen terminal UI</span>
 <span class="dim">$</span> rpi --approval ask           <span class="dim"># confirm write, edit, and bash</span>
 <span class="dim">$</span> rpi --read-only -p "inspect" <span class="dim"># one-shot without mutating tools</span>
 <span class="dim">$</span> rpi -r                       <span class="dim"># resume latest session</span></code></pre>

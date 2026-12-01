@@ -35,7 +35,7 @@ cargo build && ./scripts/verify/smoke.sh
 | [`src/config/`](src/config/mod.rs) | Partial JSON config merge (`mod.rs`), provider presets (`presets.rs`), `RPI_*` env parsing (`env.rs`), and project conventions (`conventions.rs`) |
 | [`src/provider/mod.rs`](src/provider/mod.rs) | `Provider` trait, `http_agent` builder (timeouts & proxy control), `parse_tool_input`, error formatting |
 | [`src/provider/sse.rs`](src/provider/sse.rs) | Pull-based WHATWG Server-Sent Events parser shared by streaming providers |
-| [`src/provider/openai.rs`](src/provider/openai.rs) | OpenAI Chat Completions wire adapter (used by `openai` and `mimo`, streaming + JSON fallback) |
+| [`src/provider/openai.rs`](src/provider/openai.rs) | OpenAI Chat Completions wire adapter (used by `openai`, `mimo`, and `deepseek`, streaming + JSON fallback) |
 | [`src/provider/anthropic.rs`](src/provider/anthropic.rs) | Anthropic Messages wire adapter (`/v1/messages`, tool result folding, thinking suppression) |
 | [`src/tools/mod.rs`](src/tools/mod.rs) | `Tool` trait, panic-containing `ToolRegistry`, argument helpers, `clip_output`, strict UTF-8 / binary checks |
 | [`src/tools/fs/`](src/tools/fs/mod.rs) | `read`, `write`, `edit`, and `ls` tools |

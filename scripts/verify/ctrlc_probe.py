@@ -172,7 +172,7 @@ def main() -> int:
     checker = Checker()
     try:
         print("case 1: two Ctrl+C at an empty prompt exit")
-        session = Session(binary, work, home, base_url)
+        session = Session(binary, work, home, base_url, "--repl")
         try:
             session.drain(1.2)
             session.send(b"\x03")
@@ -189,7 +189,7 @@ def main() -> int:
             session.close()
 
         print("case 2: Ctrl+C on a half-typed line clears it, second press exits")
-        session = Session(binary, work, home, base_url)
+        session = Session(binary, work, home, base_url, "--repl")
         try:
             session.drain(1.2)
             session.send(b"half typed prompt")
@@ -205,7 +205,7 @@ def main() -> int:
             session.close()
 
         print("case 3: Ctrl+C while streaming aborts the turn, not the process")
-        session = Session(binary, work, home, base_url)
+        session = Session(binary, work, home, base_url, "--repl")
         try:
             session.drain(1.2)
             session.send(b"read hello.txt\n")

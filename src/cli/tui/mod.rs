@@ -1,5 +1,6 @@
 //! Interactive terminal frontend. Only the UI thread reads or writes the TTY.
 
+mod model_picker;
 mod transcript;
 mod view;
 mod worker;
@@ -29,12 +30,14 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::ui::format_duration;
 
+pub(super) use model_picker::pick_model;
+use model_picker::{ModelPicker, PickerAction};
 use transcript::{Kind, Transcript, clean};
 use worker::{Cancellation, Event, Job};
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "List commands"),
-    ("/model", "Show or switch model"),
+    ("/model", "Choose a model"),
     ("/approval", "Show or change approval mode"),
     ("/undo", "Roll back a file change"),
     ("/tools", "List enabled tools"),
@@ -104,11 +107,7 @@ pub(super) fn run(
                             return Ok(());
                         }
                     }
-                    Input::Paste(text) if state.pending.is_none() => {
-                        state.draft.insert(&clean(&text));
-                        state.menu_index = 0;
-                        state.hide_menu = false;
-                    }
+                    Input::Paste(text) => state.paste(&text),
                     _ => {}
                 }
             }
@@ -161,6 +160,7 @@ struct State {
     transcript: Transcript,
     draft: Draft,
     pending: Option<PendingApproval>,
+    model_picker: Option<(ModelPicker, Sender<String>)>,
     busy: bool,
     cancelling: bool,
     last_interrupt: Option<Instant>,
@@ -193,6 +193,10 @@ impl State {
             Event::Notice(message) => {
                 self.transcript.push(Kind::Notice, &message);
             }
+            Event::ModelPicker { models, reply } if !self.cancelling => {
+                self.model_picker = Some((ModelPicker::new(models), reply));
+            }
+            Event::ModelPicker { .. } => {}
             Event::Approval { request, reply, .. } if self.cancelling => {
                 let _ = reply.send(ApprovalDecision::Cancel);
                 self.transcript.push(
@@ -216,6 +220,7 @@ impl State {
             Event::Transcript(messages) => self.transcript.restore(&messages),
             Event::Finished { model, approval } => {
                 self.pending = None;
+                self.model_picker = None;
                 self.busy = false;
                 self.cancelling = false;
                 self.model = model;
@@ -224,6 +229,16 @@ impl State {
                 self.transcript.end_tool();
             }
             Event::Exit => {}
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if let Some((picker, _)) = &mut self.model_picker {
+            picker.paste(text);
+        } else if self.pending.is_none() {
+            self.draft.insert(&clean(text));
+            self.menu_index = 0;
+            self.hide_menu = false;
         }
     }
 
@@ -242,6 +257,17 @@ impl State {
     }
 
     fn key(&mut self, key: KeyEvent, submit: &Sender<Job>, cancel: &Cancellation) -> Result<bool> {
+        if let Some((picker, reply)) = &mut self.model_picker {
+            match picker.key(key) {
+                PickerAction::Continue => {}
+                PickerAction::Cancel => self.model_picker = None,
+                PickerAction::Select(model) => {
+                    let _ = reply.send(model);
+                    self.model_picker = None;
+                }
+            }
+            return Ok(true);
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
             if self.busy {

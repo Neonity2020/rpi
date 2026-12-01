@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -31,6 +31,10 @@ pub(super) enum Event {
         elapsed: Duration,
     },
     Notice(String),
+    ModelPicker {
+        models: Vec<String>,
+        reply: Sender<String>,
+    },
     Approval {
         request: ApprovalRequest,
         arguments: String,
@@ -60,6 +64,7 @@ impl Cancellation {
 
     pub fn reset(&self) {
         self.requested.store(false, Ordering::SeqCst);
+        self.agent.store(false, Ordering::SeqCst);
     }
 
     pub fn cancel(&self) {
@@ -131,6 +136,17 @@ impl EventUi {
             self.cancel.cancel();
         }
     }
+
+    fn wait_for_reply<T>(&self, receiver: Receiver<T>) -> Option<T> {
+        while !self.cancel.agent.load(Ordering::SeqCst) {
+            match receiver.recv_timeout(Duration::from_millis(25)) {
+                Ok(response) => return Some(response),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        None
+    }
 }
 
 impl Ui for EventUi {
@@ -167,6 +183,15 @@ impl Ui for EventUi {
         self.send(Event::Notice(message.to_owned()));
     }
 
+    fn pick_model(&mut self, models: &[String]) -> Option<String> {
+        let (reply, selection) = channel();
+        self.send(Event::ModelPicker {
+            models: models.to_vec(),
+            reply,
+        });
+        self.wait_for_reply(selection)
+    }
+
     fn confirm_tool(&mut self, request: &ApprovalRequest) -> ApprovalDecision {
         let (reply, decision) = channel();
         let arguments = serde_json::to_string_pretty(&self.arguments)
@@ -176,17 +201,7 @@ impl Ui for EventUi {
             arguments,
             reply,
         });
-        loop {
-            if self.cancel.agent.load(Ordering::SeqCst) {
-                return ApprovalDecision::Cancel;
-            }
-            match decision.recv_timeout(Duration::from_millis(25)) {
-                Ok(response) => return response,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return ApprovalDecision::Cancel;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        }
+        self.wait_for_reply(decision)
+            .unwrap_or(ApprovalDecision::Cancel)
     }
 }

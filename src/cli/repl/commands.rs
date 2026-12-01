@@ -3,14 +3,15 @@
 use crate::agent::Agent;
 use crate::approval::ApprovalMode;
 use crate::cli::conversation::Conversation;
-use crate::config::Config;
+use crate::config::{Config, PROVIDER_DEEPSEEK, PROVIDER_MIMO, PROVIDER_OPENAI, default_model};
 use crate::error::{Error, Result};
 use crate::provider;
-use crate::ui::Ui;
+use crate::ui::{MODEL_USAGE, Ui};
 
 pub(in crate::cli) struct ReplConfig<'a> {
     startup: &'a Config,
     pub(super) active: Config,
+    recent_models: Vec<String>,
 }
 
 impl<'a> ReplConfig<'a> {
@@ -18,6 +19,7 @@ impl<'a> ReplConfig<'a> {
         Self {
             startup,
             active: startup.clone(),
+            recent_models: Vec::new(),
         }
     }
 
@@ -26,7 +28,7 @@ impl<'a> ReplConfig<'a> {
             .split_once(char::is_whitespace)
             .unwrap_or((&self.active.provider, arg));
         let model = model.trim();
-        if model.is_empty() || model.contains(char::is_whitespace) {
+        if model.is_empty() || model.starts_with("--") || model.contains(char::is_whitespace) {
             return Err(Error::Config(MODEL_USAGE.to_string()));
         }
 
@@ -54,12 +56,30 @@ impl<'a> ReplConfig<'a> {
         agent.set_context_window(next.effective_context_window());
         agent.set_model(next.model.clone());
         self.active = next;
+        let selected = format!("{} {}", self.active.provider, self.active.model);
+        self.recent_models.retain(|model| model != &selected);
+        self.recent_models.insert(0, selected);
+        self.recent_models.truncate(5);
         Ok(())
     }
-}
 
-pub(super) const MODEL_USAGE: &str =
-    "usage: /model [<model> | <provider> <model>] (openai, anthropic, mimo)";
+    fn models(&self, agent: &Agent) -> Vec<String> {
+        let mut models = vec![format!("{} {}", self.active.provider, agent.model())];
+        let startup = format!("{} {}", self.startup.provider, self.startup.model);
+        for model in self.recent_models.iter().cloned().chain([startup]).chain(
+            [PROVIDER_OPENAI, PROVIDER_MIMO, PROVIDER_DEEPSEEK]
+                .into_iter()
+                .filter_map(|provider| {
+                    default_model(provider).map(|model| format!("{provider} {model}"))
+                }),
+        ) {
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        models
+    }
+}
 
 /// Handle a slash command. Returns `false` when the session should end.
 pub(in crate::cli) fn command(
@@ -85,15 +105,13 @@ pub(in crate::cli) fn command(
             ui.on_notice("conversation cleared");
         }
         "/model" => {
-            if arg.is_empty() {
-                ui.on_notice(&format!(
-                    "model: {} via {}",
-                    agent.model(),
-                    config.active.provider
-                ));
-                ui.on_notice(MODEL_USAGE);
+            let selected = if arg.is_empty() {
+                ui.pick_model(&config.models(agent))
             } else {
-                match config.switch_model(arg, agent) {
+                Some(arg.to_owned())
+            };
+            if let Some(model) = selected {
+                match config.switch_model(&model, agent) {
                     Ok(()) => ui.on_notice(&format!(
                         "model switched to {} via {}",
                         agent.model(),
@@ -372,9 +390,9 @@ pub(super) fn format_bytes(bytes: usize) -> String {
 const HELP: &str = "\
 commands:
   /help              show this help
-  /model             show the active provider, model and switch syntax
+  /model             open the model picker
   /model <model>     switch models on the active provider
-  /model <provider> <model>  switch provider and model (openai | anthropic | mimo)
+  /model <provider> <model>  switch provider and model (openai | anthropic | mimo | deepseek)
   /approval [mode]   show or switch approval mode (auto | ask | read-only)
   /undo [n] [flags]  revert recent file edits (`--force`, or `/undo drop`)
   /tools             list available tools

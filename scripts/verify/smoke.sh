@@ -153,6 +153,16 @@ run --read-only -p "read hello.txt" >/dev/null 2>/dev/null
 check_last_request '{t["function"]["name"] for t in payload.get("tools", [])}.isdisjoint({"write", "edit", "bash"}) and "read" in {t["function"]["name"] for t in payload.get("tools", [])}'
 echo "ok"
 
+echo "== redirected input keeps the line-based interface =="
+answer=$(run </dev/null)
+grep -q 'type /help for commands' <<<"$answer"
+if run --tui </dev/null >"$tmp/tui-output.txt" 2>"$tmp/tui-error.txt"; then
+  echo "FAIL: --tui accepted redirected input" >&2
+  exit 1
+fi
+grep -q -- '--tui requires an interactive terminal' "$tmp/tui-error.txt"
+echo "ok"
+
 if [[ "${SKIP_CTRLC_PROBE:-0}" != "1" ]]; then
   echo "== Ctrl+C semantics (pty) =="
   python3 scripts/verify/ctrlc_probe.py --bin "$bin" --delay 3

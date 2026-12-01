@@ -22,7 +22,8 @@ use crate::error::{Error, Result};
 
 pub use env::{config_file_path, home_dir, load_dotenv};
 pub use presets::{
-    PROVIDER_ANTHROPIC, PROVIDER_MIMO, PROVIDER_OPENAI, default_base_url, default_model,
+    PROVIDER_ANTHROPIC, PROVIDER_DEEPSEEK, PROVIDER_MIMO, PROVIDER_OPENAI, default_base_url,
+    default_model,
 };
 
 /// Runtime configuration for one `rpi` process.
@@ -200,10 +201,10 @@ impl Config {
     pub fn validate(&mut self) -> Result<()> {
         self.provider = self.provider.trim().to_ascii_lowercase();
         match self.provider.as_str() {
-            PROVIDER_OPENAI | PROVIDER_ANTHROPIC | PROVIDER_MIMO => {}
+            PROVIDER_OPENAI | PROVIDER_ANTHROPIC | PROVIDER_MIMO | PROVIDER_DEEPSEEK => {}
             other => {
                 return Err(Error::Config(format!(
-                    "unknown provider '{other}' (expected '{PROVIDER_OPENAI}', '{PROVIDER_ANTHROPIC}' or '{PROVIDER_MIMO}')"
+                    "unknown provider '{other}' (expected '{PROVIDER_OPENAI}', '{PROVIDER_ANTHROPIC}', '{PROVIDER_MIMO}' or '{PROVIDER_DEEPSEEK}')"
                 )));
             }
         }
@@ -356,6 +357,17 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_provider_gets_its_own_endpoint_and_default_model() {
+        let mut config = Config {
+            provider: "deepseek".into(),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(config.effective_base_url(), "https://api.deepseek.com/v1");
+        assert_eq!(config.model, "deepseek-chat");
+    }
+
+    #[test]
     fn explicit_model_survives_provider_defaults() {
         let mut config = Config {
             provider: "mimo".into(),
@@ -498,6 +510,7 @@ mod tests {
             "OPENAI_API_KEY" => Some("sk-o".to_string()),
             "ANTHROPIC_API_KEY" => Some("sk-a".to_string()),
             "XIAOMI_TOKEN_PLAN_CN_API_KEY" => Some("tp-x".to_string()),
+            "DEEPSEEK_API_KEY" => Some("sk-d".to_string()),
             _ => None,
         };
 
@@ -512,6 +525,12 @@ mod tests {
         mimo.provider = "MiMo".to_string();
         mimo.apply_provider_key_fallback_with(lookup);
         assert_eq!(mimo.api_key.as_deref(), Some("tp-x"));
+
+        let mut deepseek = Config::default();
+        deepseek.apply_env_with(lookup).unwrap();
+        deepseek.provider = "DeepSeek".to_string();
+        deepseek.apply_provider_key_fallback_with(lookup);
+        assert_eq!(deepseek.api_key.as_deref(), Some("sk-d"));
     }
 
     #[test]
