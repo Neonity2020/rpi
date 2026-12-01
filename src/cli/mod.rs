@@ -64,6 +64,9 @@ pub fn run() -> Result<()> {
     }
     config.approval = resolve_approval_override(&cli, config.approval)?;
     config.validate()?;
+    if cli.mode.as_deref() == Some("rpc") {
+        return crate::runtime::rpc::run(config, &cwd);
+    }
 
     if config.api_key.is_none() {
         let env_hint = match config.provider.as_str() {

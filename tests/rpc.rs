@@ -1,0 +1,348 @@
+//! JSONL RPC integration tests for the machine-facing stdio interface.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use common::workspace::TempWorkspace;
+use serde_json::{Value, json};
+
+struct RpcProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    pending: Vec<Value>,
+}
+
+impl RpcProcess {
+    fn start(home: &TempWorkspace, cwd: &TempWorkspace, base_url: &str) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rpi"))
+            .args(["--mode", "rpc"])
+            .current_dir(cwd.path())
+            .env("HOME", home.path())
+            .env("RPI_BASE_URL", base_url)
+            .env("RPI_MODEL", "test-model")
+            .env("RPI_API_KEY", "test-key")
+            .env("RPI_PROXY", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start rpi rpc process");
+        let stdin = child.stdin.take().expect("rpc stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("rpc stdout"));
+        Self {
+            child,
+            stdin,
+            stdout,
+            pending: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, value: Value) {
+        writeln!(self.stdin, "{value}").expect("write rpc request");
+        self.stdin.flush().expect("flush rpc request");
+    }
+
+    fn read(&mut self) -> Value {
+        if !self.pending.is_empty() {
+            return self.pending.remove(0);
+        }
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).expect("read rpc output");
+        assert!(!line.is_empty(), "rpc process closed stdout");
+        serde_json::from_str(&line).expect("rpc output is JSON")
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            if let Some(index) = self.pending.iter().position(|message| message["id"] == id) {
+                return self.pending.remove(index);
+            }
+            let response = self.read();
+            if response["id"] == id {
+                return response;
+            }
+            self.pending.push(response);
+        }
+    }
+
+    fn stop(mut self) {
+        let _ = self.stdin.flush();
+        drop(self.stdin);
+        let status = self.child.wait().expect("wait for rpi rpc process");
+        assert!(status.success(), "rpi rpc exited with {status}");
+    }
+}
+
+fn mock_openai_server(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
+    let (base_url, _requests, handle) = mock_openai_server_with_capture(responses);
+    (base_url, handle)
+}
+
+fn mock_openai_server_with_capture(
+    responses: Vec<String>,
+) -> (String, Arc<Mutex<Vec<Value>>>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
+    let address = listener.local_addr().expect("mock address");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_ref = Arc::clone(&captured);
+    let handle = thread::spawn(move || {
+        for body in responses {
+            let (mut stream, _) = listener.accept().expect("accept provider request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set provider read timeout");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone provider stream"));
+            let mut line = String::new();
+            let mut content_length = 0usize;
+            while reader.read_line(&mut line).expect("read provider header") > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().expect("content length");
+                }
+                line.clear();
+            }
+            let mut request_body = vec![0; content_length];
+            reader
+                .read_exact(&mut request_body)
+                .expect("read provider request body");
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&request_body) {
+                captured_ref
+                    .lock()
+                    .expect("lock captured requests")
+                    .push(parsed);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write provider response");
+            stream.flush().expect("flush provider response");
+        }
+    });
+    (format!("http://{address}/v1"), captured, handle)
+}
+
+fn text_response(text: &str) -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+    )
+}
+
+#[test]
+fn rpc_session_can_be_listed_and_resumed_from_jsonl_storage() {
+    let home = TempWorkspace::new("rpc-home");
+    let cwd = TempWorkspace::new("rpc-cwd");
+    let (base_url, provider) = mock_openai_server(Vec::new());
+    let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
+
+    let initialized = rpc.request(1, "initialize", json!({}));
+    assert_eq!(initialized["result"]["protocolVersion"], 1);
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "rpi");
+    assert_eq!(initialized["result"]["capabilities"]["modelSwitch"], true);
+    assert_eq!(initialized["result"]["provider"], "openai");
+    assert_eq!(initialized["result"]["model"], "test-model");
+    assert_eq!(initialized["result"]["baseUrl"], base_url);
+    assert_eq!(initialized["result"]["hasApiKey"], true);
+
+    let started = rpc.request(2, "session/start", json!({}));
+    assert!(started["result"]["sessionId"].as_str().is_some());
+    let session_id = started["result"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(started["result"]["resumeCursor"]["sessionId"], session_id);
+    rpc.request(3, "session/stop", json!({"sessionId": session_id}));
+    rpc.stop();
+
+    let mut resumed = RpcProcess::start(&home, &cwd, &base_url);
+    let sessions = resumed.request(4, "session/list", json!({}));
+    assert_eq!(sessions["result"]["sessions"][0]["id"], session_id);
+    let continued = resumed.request(5, "session/start", json!({"resumeSessionId": session_id}));
+    assert_eq!(continued["result"]["sessionId"], session_id);
+    resumed.request(6, "session/stop", json!({"sessionId": session_id}));
+    resumed.stop();
+    provider.join().expect("mock provider thread");
+}
+
+#[test]
+fn rpc_streams_turn_events_and_waits_for_tool_approval() {
+    let home = TempWorkspace::new("rpc-approval-home");
+    let cwd = TempWorkspace::new("rpc-approval-cwd");
+    let tool_arguments = json!({"path": "result.txt", "content": "approved"}).to_string();
+    let tool_call = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "write", "arguments": tool_arguments}}]}, "finish_reason": null}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    );
+    let (base_url, provider) = mock_openai_server(vec![tool_call, text_response("done")]);
+    let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
+
+    rpc.request(1, "initialize", json!({}));
+    let started = rpc.request(2, "session/start", json!({"approvalMode": "ask"}));
+    let session_id = started["result"]["sessionId"].as_str().unwrap();
+    let turn = rpc.request(
+        3,
+        "turn/start",
+        json!({"sessionId": session_id, "turnId": "turn-1", "input": "write a file"}),
+    );
+    assert_eq!(turn["result"]["turnId"], "turn-1");
+
+    let mut saw_text = false;
+    let mut started_call_id = None;
+    let mut approval_call_id = None;
+    let mut completed_call_id = None;
+    loop {
+        let event = rpc.read();
+        assert_eq!(event["method"], "event");
+        let params = &event["params"];
+        match params["type"].as_str().unwrap_or_default() {
+            "tool.started" => {
+                started_call_id = params["payload"]["callId"].as_str().map(str::to_string);
+            }
+            "tool.approvalRequested" => {
+                approval_call_id = params["payload"]["callId"].as_str().map(str::to_string);
+                let request_id = params["payload"]["requestId"].clone();
+                let response = rpc.request(
+                    4,
+                    "approval/respond",
+                    json!({"sessionId": session_id, "requestId": request_id, "decision": "accept"}),
+                );
+                assert!(response.get("error").is_none(), "{response}");
+            }
+            "tool.completed" => {
+                completed_call_id = params["payload"]["callId"].as_str().map(str::to_string);
+            }
+            "text.delta" => saw_text |= params["payload"]["delta"] == "done",
+            "turn.completed" => {
+                assert_eq!(params["payload"]["state"], "completed");
+                assert!(params["payload"]["contextWindow"].as_u64().is_some());
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_text, "expected streamed assistant text");
+    assert!(started_call_id.is_some(), "expected callId on tool.started");
+    assert_eq!(approval_call_id, started_call_id);
+    assert_eq!(completed_call_id, started_call_id);
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("result.txt")).unwrap(),
+        "approved"
+    );
+    rpc.request(5, "session/stop", json!({"sessionId": session_id}));
+    rpc.stop();
+    provider.join().expect("mock provider thread");
+}
+
+#[test]
+fn rpc_interrupts_pending_tool_approval_without_deadlock() {
+    let home = TempWorkspace::new("rpc-interrupt-home");
+    let cwd = TempWorkspace::new("rpc-interrupt-cwd");
+    let tool_arguments = json!({"path": "blocked.txt", "content": "never"}).to_string();
+    let tool_call = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "write", "arguments": tool_arguments}}]}, "finish_reason": null}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    );
+    let (base_url, provider) = mock_openai_server(vec![tool_call]);
+    let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
+
+    rpc.request(1, "initialize", json!({}));
+    let started = rpc.request(2, "session/start", json!({"approvalMode": "ask"}));
+    let session_id = started["result"]["sessionId"].as_str().unwrap();
+    rpc.request(
+        3,
+        "turn/start",
+        json!({"sessionId": session_id, "turnId": "turn-int", "input": "write blocked"}),
+    );
+
+    let completed_state;
+    loop {
+        let event = rpc.read();
+        let params = &event["params"];
+        match params["type"].as_str().unwrap_or_default() {
+            "tool.approvalRequested" => {
+                let interrupted = rpc.request(
+                    4,
+                    "turn/interrupt",
+                    json!({"sessionId": session_id, "turnId": "turn-int"}),
+                );
+                assert!(interrupted.get("error").is_none(), "{interrupted}");
+            }
+            "turn.completed" => {
+                completed_state = params["payload"]["state"].as_str().map(str::to_string);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(completed_state.as_deref(), Some("interrupted"));
+    assert!(!cwd.path().join("blocked.txt").exists());
+    rpc.request(5, "session/stop", json!({"sessionId": session_id}));
+    rpc.stop();
+    provider.join().expect("mock provider thread");
+}
+
+#[test]
+fn rpc_applies_system_instructions_model_override_and_survives_invalid_session_start() {
+    let home = TempWorkspace::new("rpc-override-home");
+    let cwd = TempWorkspace::new("rpc-override-cwd");
+    let (base_url, captured, provider) = mock_openai_server_with_capture(vec![text_response("ok")]);
+    let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
+
+    let invalid = rpc.request(1, "session/start", json!({"approvalMode": "bogus"}));
+    assert!(invalid.get("error").is_some(), "expected JSON-RPC error");
+
+    let init = rpc.request(2, "initialize", json!({}));
+    assert_eq!(init["result"]["protocolVersion"], 1);
+
+    let started = rpc.request(
+        3,
+        "session/start",
+        json!({"systemInstructions": "Running inside T3 Code test harness."}),
+    );
+    let session_id = started["result"]["sessionId"].as_str().unwrap();
+    rpc.request(
+        4,
+        "turn/start",
+        json!({
+            "sessionId": session_id,
+            "turnId": "turn-override",
+            "input": "hello",
+            "model": "gpt-4.1-mini"
+        }),
+    );
+
+    loop {
+        let event = rpc.read();
+        if event["params"]["type"] == "turn.completed" {
+            assert_eq!(event["params"]["payload"]["state"], "completed");
+            break;
+        }
+    }
+
+    let requests = captured.lock().expect("lock captured requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], "gpt-4.1-mini");
+    let system_message = requests[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        system_message.contains("Running inside T3 Code test harness."),
+        "expected systemInstructions in system prompt: {system_message}"
+    );
+
+    rpc.request(5, "session/stop", json!({"sessionId": session_id}));
+    rpc.stop();
+    provider.join().expect("mock provider thread");
+}

@@ -13,6 +13,7 @@ pub struct Cli {
     pub tui: bool,
     pub repl: bool,
     pub resume: bool,
+    pub mode: Option<String>,
     pub no_color: bool,
     pub no_conventions: bool,
     pub read_only: bool,
@@ -38,6 +39,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
             "-p" | "--print" => cli.print = true,
             "--tui" => cli.tui = true,
             "--repl" => cli.repl = true,
+            "--mode" => cli.mode = Some(next_value(&mut args, &arg)?),
             "--resume" | "-r" => cli.resume = true,
             "--session" => cli.session = Some(next_value(&mut args, &arg)?),
             "--no-color" => cli.no_color = true,
@@ -57,6 +59,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli> {
                     let target = match flag {
                         "-m" | "--model" => &mut cli.model,
                         "--provider" => &mut cli.provider,
+                        "--mode" => &mut cli.mode,
                         "--env-file" => &mut cli.env_file,
                         "--approval" => &mut cli.approval,
                         "--session" => &mut cli.session,
@@ -96,6 +99,18 @@ fn next_value(
 pub fn validate_cli_conflicts(cli: &Cli) -> Result<()> {
     if cli.tui && cli.repl {
         return Err(Error::Config("cannot combine --tui with --repl".into()));
+    }
+    if let Some(mode) = cli.mode.as_deref()
+        && mode != "rpc"
+    {
+        return Err(Error::Config(format!(
+            "unknown mode '{mode}' (expected 'rpc')"
+        )));
+    }
+    if cli.mode.is_some() && (cli.tui || cli.repl || cli.print || !cli.prompt.is_empty()) {
+        return Err(Error::Config(
+            "--mode rpc cannot be combined with terminal modes or a prompt".into(),
+        ));
     }
     if (cli.tui || cli.repl) && (cli.print || !cli.prompt.is_empty()) {
         let flag = if cli.tui { "--tui" } else { "--repl" };
@@ -142,6 +157,8 @@ pub const HELP: &str = "\
 rpi — a small, readable AI coding agent
 
 USAGE:
+    rpi --mode rpc               JSONL JSON-RPC server on stdin/stdout
+
     rpi                        full-screen session in an interactive terminal
     rpi -p \"<prompt>\"          one-shot answer on stdout
     rpi --resume               continue the latest session for this directory
