@@ -46,13 +46,16 @@ class Session:
     def __init__(self, binary: str, work: str, home: str, base_url: str, *args: str):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-        env = dict(os.environ)
+        # Scrub ambient RPI_* exports so the probe is hermetic regardless of
+        # the invoking shell, then apply exactly what the assertions need.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RPI_")}
         env.update(
             {
                 "HOME": home,
                 "RPI_BASE_URL": base_url,
                 "RPI_API_KEY": "test-key",
                 "RPI_MODEL": "mock-model",
+                "RPI_PROXY": "",
                 "TERM": "xterm-256color",
             }
         )

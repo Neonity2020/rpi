@@ -10,6 +10,14 @@ if [[ ! -x "$bin" ]]; then
 fi
 bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
 
+# Stay hermetic: drop any RPI_* exported by the invoking shell so the suite
+# can never reach a real provider. RPI_BIN was consumed above; per-invocation
+# overrides (e.g. `RPI_PROVIDER=anthropic run ...`) are set at call time and
+# still win.
+for name in $(compgen -e | grep '^RPI_' || true); do
+  unset "$name"
+done
+
 tmp=$(mktemp -d)
 srv=""
 cleanup() {

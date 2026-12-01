@@ -21,7 +21,16 @@ struct RpcProcess {
 
 impl RpcProcess {
     fn start(home: &TempWorkspace, cwd: &TempWorkspace, base_url: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rpi"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rpi"));
+        // Scrub ambient RPI_* exports from the invoking shell so the assertions
+        // below hold regardless of the developer's environment (RPI_PROVIDER,
+        // RPI_SYSTEM_PROMPT, ...). Explicit values are applied afterwards.
+        for (key, _) in std::env::vars() {
+            if key.starts_with("RPI_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
             .args(["--mode", "rpc"])
             .current_dir(cwd.path())
             .env("HOME", home.path())
