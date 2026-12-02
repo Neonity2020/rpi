@@ -168,12 +168,7 @@ fn composer<'a>(
         ]));
     }
     content.push(Line::styled("▎", accent));
-    let surface = if colored {
-        Style::default().fg(Color::White).bg(Color::Indexed(236))
-    } else {
-        Style::default()
-    };
-    frame.render_widget(Paragraph::new(content).style(surface), area);
+    frame.render_widget(Paragraph::new(content), area);
 }
 
 fn footer(frame: &mut Frame<'_>, area: Rect, state: &State, has_menu: bool) {
@@ -471,5 +466,22 @@ mod tests {
         assert_eq!(format_tokens(420), "420");
         assert_eq!(format_tokens(4_500), "4.5k");
         assert_eq!(format_tokens(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn composer_uses_terminal_colors_for_text_and_background() {
+        for colored in [false, true] {
+            let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+            let mut state = State {
+                color: colored,
+                draft: Draft::new("hello".to_owned()),
+                ..State::default()
+            };
+            terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+            let cell = &terminal.backend().buffer()[(4, 6)];
+            assert_eq!(cell.symbol(), "h");
+            assert_eq!(cell.fg, Color::Reset);
+            assert_eq!(cell.bg, Color::Reset);
+        }
     }
 }

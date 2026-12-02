@@ -72,7 +72,6 @@ fn entry_style(kind: Kind, color: bool) -> Style {
         Kind::User if color => Style::default().fg(Color::Cyan),
         Kind::Thinking => Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC),
         Kind::Tool if color => Style::default().fg(Color::LightYellow),
-        Kind::Notice => Style::default().add_modifier(Modifier::DIM),
         _ => Style::default(),
     }
 }
