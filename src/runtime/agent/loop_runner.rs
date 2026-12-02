@@ -85,10 +85,10 @@ impl Agent {
 
     /// Run one user turn to completion.
     ///
-    /// If the request is cancelled (Ctrl+C) the transcript is rolled back to
-    /// where it was before the turn, so the next request never carries a
-    /// dangling `tool_use` without its result.
+    /// Failed turns that reached a mutating tool retain their tool results and
+    /// a failure marker. Earlier failures roll back the turn.
     pub fn run_turn(&mut self, input: &str, ui: &mut dyn Ui) -> Result<TurnReport> {
+        self.failed_turn_recorded = false;
         self.reset_cancel();
         self.run_turn_inner(input, ui)
     }
@@ -100,6 +100,7 @@ impl Agent {
         ui: &mut dyn Ui,
         cancel: Arc<AtomicBool>,
     ) -> Result<TurnReport> {
+        self.failed_turn_recorded = false;
         if cancel.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
         }
@@ -131,6 +132,7 @@ impl Agent {
         let mut transcript = String::new();
         let mut steps = 0usize;
         let mut tool_calls = 0usize;
+        let mut attempted_mutation = false;
 
         loop {
             if self.settings.auto_compact
@@ -142,8 +144,7 @@ impl Agent {
                     turn_start,
                 )
             {
-                self.rollback_turn(pre_turn_backup, turn_start);
-                return Err(error);
+                return Err(self.fail_turn(error, pre_turn_backup, turn_start, attempted_mutation));
             }
             steps += 1;
 
@@ -159,14 +160,22 @@ impl Agent {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     ui.on_assistant_end();
-                    self.rollback_turn(pre_turn_backup, turn_start);
-                    return Err(error);
+                    return Err(self.fail_turn(
+                        error,
+                        pre_turn_backup,
+                        turn_start,
+                        attempted_mutation,
+                    ));
                 }
             };
             ui.on_assistant_end();
             if self.cancel.load(Ordering::SeqCst) {
-                self.rollback_turn(pre_turn_backup, turn_start);
-                return Err(Error::Cancelled);
+                return Err(self.fail_turn(
+                    Error::Cancelled,
+                    pre_turn_backup,
+                    turn_start,
+                    attempted_mutation,
+                ));
             }
             self.usage.add(outcome.usage);
             if outcome.usage.input_tokens > 0 {
@@ -199,18 +208,20 @@ impl Agent {
             let mut results = Vec::with_capacity(calls.len());
             for (id, name, input) in calls {
                 if self.cancel.load(Ordering::SeqCst) {
-                    self.rollback_turn(pre_turn_backup, turn_start);
-                    return Err(Error::Cancelled);
+                    results.push(ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: "not executed: turn interrupted".to_string(),
+                        is_error: true,
+                    });
+                    continue;
                 }
                 tool_calls += 1;
                 ui.on_tool_start(&name, &input);
                 let tool_started = Instant::now();
-                let result = self.execute_tool(&name, &input, ui);
-                if self.cancel.load(Ordering::SeqCst) {
-                    self.rollback_turn(pre_turn_backup, turn_start);
-                    return Err(Error::Cancelled);
+                let result = self.execute_tool(&name, &input, ui, &mut attempted_mutation);
+                if attempted_mutation || !self.cancel.load(Ordering::SeqCst) {
+                    ui.on_tool_result(&name, &result, tool_started.elapsed());
                 }
-                ui.on_tool_result(&name, &result, tool_started.elapsed());
                 results.push(ContentBlock::ToolResult {
                     tool_use_id: id,
                     content: result.content,
@@ -218,6 +229,14 @@ impl Agent {
                 });
             }
             self.messages.push(Message::tool_results(results));
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(self.fail_turn(
+                    Error::Cancelled,
+                    pre_turn_backup,
+                    turn_start,
+                    attempted_mutation,
+                ));
+            }
             if self.settings.max_steps > 0 && steps >= self.settings.max_steps {
                 ui.on_notice(&format!(
                     "reached max steps ({}); send another prompt to continue",
@@ -235,7 +254,13 @@ impl Agent {
         }
     }
 
-    fn execute_tool(&mut self, name: &str, input: &Value, ui: &mut dyn Ui) -> ToolOutcome {
+    fn execute_tool(
+        &mut self,
+        name: &str,
+        input: &Value,
+        ui: &mut dyn Ui,
+        attempted_mutation: &mut bool,
+    ) -> ToolOutcome {
         if approval::is_mutating_tool(name) {
             match self.settings.approval {
                 ApprovalMode::ReadOnly => {
@@ -287,6 +312,7 @@ impl Agent {
             None
         };
 
+        *attempted_mutation |= approval::is_mutating_tool(name);
         let outcome = self.tools.run(name, input, &self.ctx);
         if !outcome.is_error
             && let Some((path, display, before)) = undo_prep
@@ -296,13 +322,29 @@ impl Agent {
         outcome
     }
 
-    fn rollback_turn(&mut self, backup: Option<Vec<Message>>, turn_start: usize) {
-        if let Some(saved) = backup {
+    fn fail_turn(
+        &mut self,
+        error: Error,
+        backup: Option<Vec<Message>>,
+        turn_start: usize,
+        attempted_mutation: bool,
+    ) -> Error {
+        if attempted_mutation {
+            let status = if matches!(&error, Error::Cancelled) {
+                "[rpi] Turn interrupted after running tools."
+            } else {
+                "[rpi] Turn failed after running tools."
+            };
+            self.messages
+                .push(Message::assistant(vec![ContentBlock::text(status)]));
+            self.failed_turn_recorded = true;
+        } else if let Some(saved) = backup {
             self.messages = saved;
         } else {
             self.messages.truncate(turn_start);
         }
         self.last_input_tokens = None;
+        error
     }
 
     fn govern_context(

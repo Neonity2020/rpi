@@ -127,7 +127,7 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
   "temperature": 0.2,
   "timeout_secs": 300,
   "max_retries": 2,
-  "approval": "auto",
+  "approval": "ask",
   "allow_shell": true
 }
 ```
@@ -149,7 +149,7 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 | `RPI_CONTEXT_WINDOW` | Override model context window in tokens (alias: `RPI_CONTEXT_TOKENS`; min `4096`) |
 | `RPI_AUTO_COMPACT` | `true`/`false` (default `true`); automatically prune/compact old turns near the context limit |
 | `RPI_LOAD_CONVENTIONS` | `true`/`false` (default `true`); load `AGENTS.md`, `.rpi/rules.md`, `.rpi/instructions.md`, and `CLAUDE.md` |
-| `RPI_APPROVAL` | `read-only`, `ask`, or `auto` (default `auto`); controls mutating tools (`write`, `edit`, `bash`) |
+| `RPI_APPROVAL` | `read-only`, `ask`, or `auto` (default `ask`); controls mutating tools (`write`, `edit`, `bash`) |
 | `RPI_ALLOW_SHELL` | `true`/`false` (default `true`); set `false` to drop the `bash` tool |
 | `RPI_PROXY` | Proxy URL (HTTP/HTTPS/SOCKS); empty (`RPI_PROXY=`), `none`, or `off` disables environment proxies |
 | `RPI_CONFIG` | Alternate JSON config file path (overrides `~/.rpi/config.json`) |
@@ -195,7 +195,7 @@ rpi --no-color -p "list exported types"
 rpi -- --flag-like-prompt-text
 ```
 
-All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--session`) accept both `--flag value` and `--flag=value` syntax. Use `-V`/`--version` for the version and `-h`/`--help` for CLI help. In one-shot mode, new session files are only created after a turn completes successfully so failed calls never hijack `--resume`.
+All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--session`) accept both `--flag value` and `--flag=value` syntax. Use `-V`/`--version` for the version and `-h`/`--help` for CLI help. In one-shot mode, a session is saved after a successful turn or after a failed or interrupted turn that attempted a mutating tool. The latter retains tool results and a failure marker so `--resume` can show what happened. One-shot mode denies mutating tools in `ask` mode because it has no approval prompt. Use `--yes` to explicitly allow scripted mutations.
 
 ### Full-screen TUI
 

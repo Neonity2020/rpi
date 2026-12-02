@@ -207,7 +207,8 @@ fn rpc_streams_turn_events_and_waits_for_tool_approval() {
     let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
 
     rpc.request(1, "initialize", json!({}));
-    let started = rpc.request(2, "session/start", json!({"approvalMode": "ask"}));
+    let started = rpc.request(2, "session/start", json!({}));
+    assert_eq!(started["result"]["approvalMode"], "ask");
     let session_id = started["result"]["sessionId"].as_str().unwrap();
     let turn = rpc.request(
         3,
@@ -567,4 +568,51 @@ fn rpc_supports_history_update_undo_and_compact() {
 
     rpc.stop();
     provider.join().expect("mock provider thread");
+}
+
+#[test]
+fn rpc_saves_failed_turn_after_write_for_session_resume() {
+    let home = TempWorkspace::new("rpc-failed-turn-home");
+    let cwd = TempWorkspace::new("rpc-failed-turn-cwd");
+    let arguments = json!({"path": "saved.txt", "content": "kept"}).to_string();
+    let tool_response = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "write-1",
+                "function": {"name": "write", "arguments": arguments}
+            }]},
+            "finish_reason": "tool_calls"
+        }]})
+    );
+    let (base_url, provider) = mock_openai_server(vec![tool_response]);
+    let mut rpc = RpcProcess::start(&home, &cwd, &base_url);
+    let started = rpc.request(1, "session/start", json!({"approvalMode": "auto"}));
+    let session_id = &started["result"]["sessionId"];
+    rpc.request(
+        2,
+        "turn/start",
+        json!({"sessionId": session_id, "input": "write saved.txt"}),
+    );
+    assert_eq!(rpc.finish_turn()["state"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("saved.txt")).unwrap(),
+        "kept"
+    );
+    rpc.stop();
+
+    let mut resumed = RpcProcess::start(&home, &cwd, &base_url);
+    let started = resumed.request(3, "session/start", json!({"resumeSessionId": session_id}));
+    assert_eq!(started["result"]["messageCount"], 4);
+    let history = resumed.request(4, "session/history", json!({"sessionId": session_id}));
+    let messages = &history["result"]["messages"];
+    assert_eq!(messages[2]["blocks"][0]["tool_use_id"], "write-1");
+    assert_eq!(messages[2]["blocks"][0]["is_error"], false);
+    assert_eq!(
+        messages[3]["blocks"][0]["text"],
+        "[rpi] Turn failed after running tools."
+    );
+    resumed.stop();
+    provider.join().unwrap();
 }

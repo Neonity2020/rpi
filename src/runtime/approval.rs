@@ -18,9 +18,9 @@ pub enum ApprovalMode {
     /// Disable `write`, `edit`, and `bash`; allow only read/search tools.
     ReadOnly,
     /// Prompt before executing `write`, `edit`, or `bash`.
+    #[default]
     Ask,
     /// Allow all enabled tools without prompting.
-    #[default]
     Auto,
 }
 

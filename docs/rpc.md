@@ -28,7 +28,7 @@ Client                          rpi --mode rpc
   │ ── notifications/exit ───────▶ │ (or close stdin)
 ```
 
-One RPC process owns at most one active session at a time.
+One RPC process owns at most one active session at a time. Cancelling a turn stops event delivery promptly. If its blocking provider request is still winding down, the next turn waits for it to finish or hit the configured HTTP timeout. This wait can also be cancelled.
 
 ---
 
@@ -76,7 +76,7 @@ Creates a new session or resumes an existing session from disk.
 - **Params** (all optional):
   - `provider`: `"openai" | "anthropic" | "mimo" | "deepseek"`
   - `model`: model identifier
-  - `approvalMode`: `"auto" | "ask" | "read-only"`
+  - `approvalMode`: `"auto" | "ask" | "read-only"` (inherits server configuration, default `ask`)
   - `allowShell`: boolean
   - `loadConventions`: boolean
   - `resumeSessionId`: existing session ID or unique prefix
@@ -87,7 +87,7 @@ Creates a new session or resumes an existing session from disk.
     "sessionId": "1796040835575",
     "provider": "openai",
     "model": "gpt-4o-mini",
-    "approvalMode": "auto",
+    "approvalMode": "ask",
     "messageCount": 0,
     "resumeCursor": { "schemaVersion": 1, "sessionId": "1796040835575" }
   }

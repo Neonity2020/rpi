@@ -719,7 +719,7 @@ fn transient_http_error_retries_and_succeeds() {
 }
 
 #[test]
-fn ctrl_c_cancels_running_bash_tool_and_rolls_back() {
+fn ctrl_c_cancels_running_bash_tool_and_retains_result() {
     let ws = temp_workspace("agent-cancel-bash");
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ContentBlock::ToolUse {
@@ -746,7 +746,11 @@ fn ctrl_c_cancels_running_bash_tool_and_rolls_back() {
 
     assert!(matches!(err, Error::Cancelled), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(agent.messages().is_empty());
+    assert!(matches!(
+        &agent.messages()[2].blocks[0],
+        ContentBlock::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == "c1"
+    ));
+    assert!(agent.failed_turn_recorded());
 }
 
 #[test]

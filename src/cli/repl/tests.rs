@@ -1,6 +1,7 @@
 use super::commands::parse_undo_args;
 use super::*;
 use crate::agent::AgentSettings;
+use crate::approval::ApprovalMode;
 use crate::model::{ContentBlock, Message, Usage};
 use crate::provider::{ChatRequest, Provider, StreamEvent, StreamOutcome};
 use crate::tools::test_support::temp_workspace;

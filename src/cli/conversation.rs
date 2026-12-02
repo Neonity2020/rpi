@@ -86,11 +86,16 @@ pub(super) fn run_prompt(
     conversation: &mut Conversation,
     ui: &mut dyn Ui,
 ) {
-    match agent.run_turn(text, ui) {
+    let result = agent.run_turn(text, ui);
+    let recorded = agent.failed_turn_recorded();
+    let checkpoint = result.as_ref().map_or(recorded, |report| report.compacted);
+    if (result.is_ok() || recorded)
+        && let Err(error) = conversation.persist(agent, checkpoint)
+    {
+        ui.on_notice(&format!("warning: session not saved: {error}"));
+    }
+    match result {
         Ok(report) => {
-            if let Err(error) = conversation.persist(agent, report.compacted) {
-                ui.on_notice(&format!("warning: session not saved: {error}"));
-            }
             ui.on_notice(&format!(
                 "· {} step{}, {} tool call{}, {} tokens, {}",
                 report.steps,
@@ -101,6 +106,7 @@ pub(super) fn run_prompt(
                 format_duration(report.elapsed)
             ));
         }
+        Err(Error::Cancelled) if recorded => ui.on_notice("interrupted after running tools"),
         Err(Error::Cancelled) => ui.on_notice("interrupted; turn rolled back"),
         Err(error) => ui.on_notice(&format!("error: {error}")),
     }

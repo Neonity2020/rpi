@@ -13,7 +13,6 @@ use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
 use crate::agent::Agent;
-use crate::approval::ApprovalMode;
 use crate::cli::conversation::{Conversation, run_prompt};
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -143,15 +142,10 @@ fn banner(agent: &Agent, conversation: &Conversation, ui: &mut StreamUi, config:
         agent.provider_name()
     );
     println!("{}", style.bold(&title));
-    let mode_note = if agent.approval_mode() == ApprovalMode::Auto {
-        String::new()
-    } else {
-        format!("   mode {}", agent.approval_mode())
-    };
     println!(
         "{}",
         style.dim(&format!(
-            "cwd {}   tools {}{}{}",
+            "cwd {}   tools {}{}   mode {}",
             conversation.cwd.display(),
             agent.tool_names().join(", "),
             if config.allow_shell {
@@ -159,7 +153,7 @@ fn banner(agent: &Agent, conversation: &Conversation, ui: &mut StreamUi, config:
             } else {
                 "   (shell disabled)"
             },
-            mode_note
+            agent.approval_mode()
         ))
     );
     if let Some(session) = &conversation.saved {

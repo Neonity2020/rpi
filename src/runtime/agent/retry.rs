@@ -1,7 +1,7 @@
 //! Cancel-aware provider worker execution and transient error retry backoff.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,16 @@ pub(super) struct OwnedRequest {
 enum WorkerMessage {
     Event(StreamEvent),
     Finished(Result<StreamOutcome>),
+}
+
+// A cancelled caller can return while the blocking HTTP request drains.
+// Keep the slot until the worker actually finishes, including on panic.
+struct ProviderFlight(Arc<AtomicBool>);
+
+impl Drop for ProviderFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Agent {
@@ -72,6 +82,14 @@ impl Agent {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
         }
+        while self
+            .provider_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.sleep_cancelable(Duration::from_millis(25))?;
+        }
+        let flight = ProviderFlight(Arc::clone(&self.provider_busy));
         let provider = Arc::clone(&self.provider);
         let cancelled = Arc::clone(&self.cancel);
         let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(128);
@@ -102,6 +120,7 @@ impl Agent {
                     sender.send(WorkerMessage::Event(event)).is_ok()
                 };
                 let outcome = provider.stream(&chat, &mut sink);
+                drop(flight);
                 let _ = sender.send(WorkerMessage::Finished(outcome));
             })
             .map_err(|e| Error::Provider(format!("cannot start provider worker: {e}")))?;

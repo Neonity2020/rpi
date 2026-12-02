@@ -94,6 +94,8 @@ pub struct Agent {
     usage: Usage,
     last_input_tokens: Option<u64>,
     cancel: Arc<AtomicBool>,
+    provider_busy: Arc<AtomicBool>,
+    failed_turn_recorded: bool,
     always_allowed: HashSet<String>,
     undo_stack: Vec<FileUndoEntry>,
 }
@@ -116,9 +118,19 @@ impl Agent {
             usage: Usage::default(),
             last_input_tokens: None,
             cancel,
+            provider_busy: Arc::default(),
+            failed_turn_recorded: false,
             always_allowed: HashSet::new(),
             undo_stack: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_provider_busy(&mut self, busy: Arc<AtomicBool>) {
+        self.provider_busy = busy;
+    }
+
+    pub(crate) fn failed_turn_recorded(&self) -> bool {
+        self.failed_turn_recorded
     }
 
     /// Shared flag the Ctrl+C handler flips to abort the in-flight request.
