@@ -51,6 +51,16 @@ def expect_exit(session: Session) -> None:
     raise AssertionError(f"TUI did not exit: {session.text()[-1600:]!r}")
 
 
+def force_redraw(session: Session) -> None:
+    # The raw PTY log only contains changed cells until the terminal resizes.
+    size = fcntl.ioctl(session.master, termios.TIOCGWINSZ, bytes(8))
+    rows, columns, _, _ = struct.unpack("HHHH", size)
+    fcntl.ioctl(
+        session.master, termios.TIOCSWINSZ,
+        struct.pack("HHHH", rows + 1, columns, 0, 0),
+    )
+
+
 def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
     session = Session(binary, str(work), str(home), base_url)
     try:
@@ -93,6 +103,7 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
         session.send(b"y")
         wait_for_session(session, lambda: Path(paths[0]).read_text().count(MOCK_ANSWER) == 2)
         assert (work / "hello.txt").read_text() == "approved"
+        saved = Path(paths[0]).read_bytes()
 
         offset = len(session.text())
         session.send(b"write outside\r")
@@ -101,8 +112,9 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
         session.drain(0.25)
         assert not (work.parent / "outside.txt").exists()
         session.send(b"\x03")
-        expect(session, "interrupted; turn rolled back", offset)
+        expect(session, "Ready", offset)
         assert not (work.parent / "outside.txt").exists()
+        assert Path(paths[0]).read_bytes() == saved, "cancelled turn changed the transcript"
 
         offset = len(session.text())
         session.send(b"/con")
@@ -112,7 +124,11 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
         expect(session, "Follow live output", offset)
         session.send(b"\x1b[200~ignored\x1b[201~\x1b")
         session.drain(0.3)
+        offset = len(session.text())
         session.send(b"\t\r")
+        expect(session, "Ready", offset)
+        offset = len(session.text())
+        force_redraw(session)
         expect(session, "window:", offset)
         session.drain(0.2)
         verify_model_picker(session, b"\r")
@@ -141,15 +157,8 @@ def verify_model_picker(session: Session, enter: bytes) -> None:
         offset = len(session.text())
         session.send(b"/model" + enter)
         if enter == b"\r":
-            # The picker can share cells with the transcript on the previous
-            # frame. A resize forces the terminal to receive the full title.
             session.drain(0.3)
-            size = fcntl.ioctl(session.master, termios.TIOCGWINSZ, bytes(8))
-            rows, columns, _, _ = struct.unpack("HHHH", size)
-            fcntl.ioctl(
-                session.master, termios.TIOCSWINSZ,
-                struct.pack("HHHH", rows + 1, columns, 0, 0),
-            )
+            force_redraw(session)
         expect(session, "Select model", offset)
         return offset
 

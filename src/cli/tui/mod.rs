@@ -184,6 +184,7 @@ struct State {
     menu_index: usize,
     hide_menu: bool,
     draft_width: usize,
+    draft_top: usize,
     cwd: String,
     model: String,
     mode: ApprovalMode,
@@ -471,6 +472,7 @@ fn display_cwd(cwd: &std::path::Path) -> String {
 struct Draft {
     text: String,
     cursor: usize,
+    preferred_column: Option<usize>,
 }
 
 impl Draft {
@@ -478,12 +480,14 @@ impl Draft {
         Self {
             cursor: text.len(),
             text,
+            preferred_column: None,
         }
     }
 
     fn insert(&mut self, text: &str) {
         self.text.insert_str(self.cursor, text);
         self.cursor += text.len();
+        self.preferred_column = None;
     }
 
     fn next(&self) -> usize {
@@ -514,15 +518,24 @@ impl Draft {
         let Some(row) = target.and_then(|index| rows.get(index)) else {
             return false;
         };
-        let column = self.text[rows[current].start..self.cursor].width();
+        let column = *self
+            .preferred_column
+            .get_or_insert_with(|| self.text[rows[current].start..self.cursor].width());
+        // At a soft wrap, the end offset belongs to the start of the next row.
+        let soft_wrap = self
+            .text
+            .as_bytes()
+            .get(row.end)
+            .is_some_and(|&b| b != b'\n');
         let mut actual = 0;
         self.cursor = row.start;
         for grapheme in self.text[row.clone()].graphemes(true) {
             actual += grapheme.width();
-            if actual > column {
+            let next = self.cursor + grapheme.len();
+            if actual > column || (soft_wrap && next == row.end) {
                 break;
             }
-            self.cursor += grapheme.len();
+            self.cursor = next;
         }
         true
     }
@@ -612,6 +625,7 @@ impl Draft {
             }
             _ => return false,
         }
+        self.preferred_column = None;
         true
     }
 }
@@ -716,6 +730,33 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_movement_visits_short_soft_wrapped_rows() {
+        let mut draft = Draft::new("abcd\nabc你好".into());
+        draft.cursor = 4;
+        assert!(draft.vertical(true, 4));
+        assert_eq!(draft.cursor, "abcd\nab".len());
+        assert!(draft.vertical(true, 4));
+        assert_eq!(draft.cursor, draft.text.len());
+        assert!(draft.vertical(false, 4));
+        assert_eq!(draft.cursor, "abcd\nab".len());
+        assert!(draft.vertical(false, 4));
+        assert_eq!(draft.cursor, 4);
+    }
+
+    #[test]
+    fn vertical_movement_keeps_column_through_short_lines_until_editing() {
+        let mut draft = Draft::new("你好呀\nx\nabcdef".into());
+        assert!(draft.vertical(false, 12));
+        assert_eq!(draft.cursor, "你好呀\nx".len());
+        assert!(draft.vertical(false, 12));
+        assert_eq!(draft.cursor, "你好呀".len());
+        assert!(draft.vertical(true, 12));
+        assert!(draft.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+        assert!(draft.vertical(true, 12));
+        assert_eq!(draft.cursor, "你好呀\nx\n".len());
+    }
 
     #[test]
     fn draft_readline_shortcuts_edit_words_and_lines() {

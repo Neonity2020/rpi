@@ -43,7 +43,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, state: &mut State) {
 
     // Keep the last cell free so a cursor at the end of a full row stays on that row.
     let input_width = usize::from(area.width - 4);
-    state.draft_width = input_width;
+    if state.draft_width != input_width {
+        state.draft_width = input_width;
+        state.draft.preferred_column = None;
+    }
     let input = line_ranges(&state.draft.text, input_width);
     let cursor_row = input
         .iter()
@@ -54,9 +57,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, state: &mut State) {
         .len()
         .min(usize::from((area.height - 7).min(area.height / 3)))
         .min(6);
-    let input_top = (cursor_row + 1)
-        .saturating_sub(input_rows)
-        .min(input.len() - input_rows);
+    let input_top = state.draft_top.clamp(
+        (cursor_row + 1).saturating_sub(input_rows),
+        cursor_row.min(input.len() - input_rows),
+    );
+    state.draft_top = input_top;
     let input_area = Rect::new(
         area.x,
         area.bottom() - input_rows as u16 - 4,
@@ -115,6 +120,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, state: &mut State) {
         state.busy,
         state.color,
     );
+    if input_top > 0 {
+        frame.render_widget(Line::styled("↑", FAINT).right_aligned(), row(input_area, 0));
+    }
+    if input_top + input_rows < input.len() {
+        frame.render_widget(
+            Line::styled("↓", FAINT).right_aligned(),
+            row(input_area, input_area.height - 1),
+        );
+    }
     footer(frame, area, state, menu_rows > 0);
 
     if let Some((picker, _)) = &state.model_picker {
@@ -466,6 +480,33 @@ mod tests {
         assert_eq!(format_tokens(420), "420");
         assert_eq!(format_tokens(4_500), "4.5k");
         assert_eq!(format_tokens(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn long_draft_scrolls_only_when_cursor_leaves_the_visible_rows() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+        let mut state = State {
+            draft: Draft::new("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl".to_owned()),
+            ..State::default()
+        };
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        assert_eq!(state.draft_top, 7);
+        assert_eq!(terminal.backend().buffer()[(38, 7)].symbol(), "↑");
+        assert_eq!(terminal.backend().buffer()[(38, 13)].symbol(), " ");
+
+        state.draft.cursor = "a\nb\nc\nd\ne\nf\ng\n".len();
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        assert_eq!(state.draft_top, 7);
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position().unwrap(),
+            Position::new(4, 8),
+        );
+
+        state.draft.cursor -= 2;
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        assert_eq!(state.draft_top, 6);
+        assert_eq!(terminal.backend().buffer()[(38, 7)].symbol(), "↑");
+        assert_eq!(terminal.backend().buffer()[(38, 13)].symbol(), "↓");
     }
 
     #[test]
