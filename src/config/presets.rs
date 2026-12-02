@@ -29,7 +29,7 @@ pub fn suggested_models(provider: &str) -> &'static [&'static str] {
     match provider {
         PROVIDER_OPENAI => &["gpt-4o-mini"],
         PROVIDER_MIMO => &["mimo-v2.6-pro", "mimo-v2.6-flash"],
-        PROVIDER_DEEPSEEK => &["deepseek-chat"],
+        PROVIDER_DEEPSEEK => &["deepseek-flash"],
         _ => &[],
     }
 }

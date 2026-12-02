@@ -231,7 +231,7 @@ EXAMPLES:
     RPI_API_KEY=sk-... rpi
     rpi --provider anthropic -m claude-sonnet-4-5
     RPI_BASE_URL=http://localhost:11434/v1 RPI_MODEL=qwen3 rpi   # Ollama
-    rpi --provider deepseek -m deepseek-reasoner
+    rpi --provider deepseek -m deepseek-flash
 
     # MiMo Token Plan via .env:
     #   RPI_PROVIDER=mimo

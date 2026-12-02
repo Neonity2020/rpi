@@ -102,10 +102,10 @@ RPI_API_KEY=tp-...                 # Token Plan key (tp-/ttp-), not an sk- pay-a
 # .env
 RPI_PROVIDER=deepseek
 RPI_API_KEY=sk-...
-# RPI_MODEL=deepseek-reasoner     # optional: defaults to deepseek-chat
+# RPI_MODEL=deepseek-flash       # optional, this is the default
 ```
 
-`deepseek` resolves to `https://api.deepseek.com/v1` and `deepseek-chat` over the OpenAI-compatible protocol; `deepseek-reasoner` reasoning output streams as thinking text. `DEEPSEEK_API_KEY` is also accepted as a key fallback.
+`deepseek` uses `https://api.deepseek.com/v1` and defaults to `deepseek-flash` over the OpenAI-compatible protocol. Reasoning output streams as thinking text. `DEEPSEEK_API_KEY` is also accepted as a key fallback.
 
 **Local models (Ollama / LM Studio)**:
 

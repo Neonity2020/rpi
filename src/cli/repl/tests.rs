@@ -281,8 +281,8 @@ fn context_conventions_and_compact_commands_work() {
 }
 
 #[test]
-fn model_picker_offers_mimo_models() {
-    let ws = temp_workspace("picker-mimo");
+fn model_picker_offers_mimo_and_deepseek_models() {
+    let ws = temp_workspace("picker-models");
     let config = Config {
         provider: "openai".into(),
         model: "gpt-4o-mini".into(),
@@ -302,6 +302,10 @@ fn model_picker_offers_mimo_models() {
     );
     assert!(
         models.contains(&"mimo mimo-v2.6-flash".to_string()),
+        "{models:?}"
+    );
+    assert!(
+        models.contains(&"deepseek deepseek-flash".to_string()),
         "{models:?}"
     );
 }

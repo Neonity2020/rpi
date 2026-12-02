@@ -372,7 +372,7 @@ mod tests {
         };
         config.validate().unwrap();
         assert_eq!(config.effective_base_url(), "https://api.deepseek.com/v1");
-        assert_eq!(config.model, "deepseek-chat");
+        assert_eq!(config.model, "deepseek-flash");
     }
 
     #[test]
