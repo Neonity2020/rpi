@@ -1,0 +1,28 @@
+---
+import TerminalDemo from './TerminalDemo.astro';
+---
+
+<section class="hero">
+  <div class="container hero-grid">
+    <div>
+      <p class="eyebrow">v0.3.0 · Rust · single binary</p>
+      <h1>A coding agent you can actually <em>read</em>.</h1>
+      <p class="lede">
+        <code>rpi</code> streams answers from an LLM, executes real tools in your working
+        directory — files, search, shell — and persists every turn to an append-only JSONL
+        transcript. Small enough to understand in an afternoon, capable enough for daily work.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#quickstart">Get started</a>
+        <a class="btn btn-ghost" href="https://github.com/Neonity2020/rpi/blob/main/CONTRIBUTION.md">
+          Read the internals
+        </a>
+      </div>
+      <pre class="install"><code><span class="dim">$</span> git clone https://github.com/Neonity2020/rpi.git
+<span class="dim">$</span> cargo install --path rpi
+<span class="dim">$</span> rpi</code></pre>
+    </div>
+
+    <TerminalDemo />
+  </div>
+</section>

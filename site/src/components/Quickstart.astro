@@ -1,0 +1,37 @@
+<section id="quickstart" class="section section-alt">
+  <div class="container">
+    <p class="eyebrow" data-reveal>Quickstart</p>
+    <h2 data-reveal>Up and running in one minute.</h2>
+    <div class="steps">
+      <article class="step" data-reveal style="--d: 0ms">
+        <span class="step-n">1</span>
+        <div>
+          <h3>Install</h3>
+          <p class="muted">Requires a stable Rust toolchain (Edition 2024, Rust ≥ 1.89).</p>
+          <pre><code><span class="dim">$</span> cargo install --path .</code></pre>
+        </div>
+      </article>
+      <article class="step" data-reveal style="--d: 120ms">
+        <span class="step-n">2</span>
+        <div>
+          <h3>Configure</h3>
+          <p class="muted">Copy the example env file and set your provider key.</p>
+          <pre><code><span class="dim">$</span> cp .env.example .env
+<span class="dim">$</span> $EDITOR .env   <span class="dim"># RPI_PROVIDER / RPI_API_KEY</span></code></pre>
+        </div>
+      </article>
+      <article class="step" data-reveal style="--d: 240ms">
+        <span class="step-n">3</span>
+        <div>
+          <h3>Run</h3>
+          <p class="muted">Launch the TUI, script it with JSON output, or embed it over RPC.</p>
+          <pre><code><span class="dim">$</span> rpi                                  <span class="dim"># full-screen terminal UI</span>
+<span class="dim">$</span> rpi --approval ask                   <span class="dim"># confirm write, edit, and bash</span>
+<span class="dim">$</span> rpi -p --output-format json "audit"  <span class="dim"># structured JSON for CI &amp; scripts</span>
+<span class="dim">$</span> rpi --mode rpc                       <span class="dim"># JSON-RPC 2.0 stdio server</span>
+<span class="dim">$</span> rpi -r                               <span class="dim"># resume latest session</span></code></pre>
+        </div>
+      </article>
+    </div>
+  </div>
+</section>

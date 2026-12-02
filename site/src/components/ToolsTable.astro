@@ -1,0 +1,28 @@
+---
+import { tools } from '../data/site';
+---
+
+<section id="tools" class="section">
+  <div class="container">
+    <p class="eyebrow" data-reveal>Built-in tools</p>
+    <h2 data-reveal>Files, search, and a real shell.</h2>
+    <div class="table-wrap" data-reveal>
+      <table>
+        <thead>
+          <tr><th>Tool</th><th>Purpose</th><th>Key arguments</th></tr>
+        </thead>
+        <tbody>
+          {
+            tools.map((tool) => (
+              <tr>
+                <td><code>{tool.name}</code></td>
+                <td class="muted">{tool.desc}</td>
+                <td class="args">{tool.args}</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,16 @@
+<div class="terminal" aria-hidden="true">
+  <div class="terminal-bar">
+    <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+    <span class="terminal-title">rpi — ~/project</span>
+  </div>
+  <pre class="terminal-body"><code><span class="line dim">rpi 0.3.0 — gpt-4o-mini via openai</span>
+<span class="line dim">cwd /Users/me/project   tools read, write, edit, …</span>
+<span class="line"> </span>
+<span class="line"><span class="prompt">rpi></span><span class="type-target" data-text=" why is the parser test failing?"> why is the parser test failing?</span><span class="cursor">▋</span></span>
+<span class="line"><span class="tool">⏺ grep</span> <span class="dim">&#123;"pattern":"parse_","path":"src"&#125;</span></span>
+<span class="line">  <span class="dim">⎿ src/parser.rs:41:fn parse_header … (3ms)</span></span>
+<span class="line"><span class="tool">⏺ bash</span> <span class="dim">&#123;"command":"cargo test parser"&#125;</span></span>
+<span class="line">  <span class="err">✗ test parser::rejects_empty … FAILED (1.2s)</span></span>
+<span class="line">The failure is an empty-input edge case in</span>
+<span class="line"><span class="ok">parse_header</span>. Here is the fix …</span></code></pre>
+</div>

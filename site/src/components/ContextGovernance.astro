@@ -1,0 +1,26 @@
+---
+import { tiers } from '../data/site';
+---
+
+<section id="context" class="section section-alt">
+  <div class="container">
+    <p class="eyebrow" data-reveal>Context governance</p>
+    <h2 data-reveal>Long sessions that never blow the window.</h2>
+    <p class="section-lede muted" data-reveal>
+      <code>rpi</code> budgets system prompts, tool schemas, and conversation tokens with
+      ASCII + CJK-aware estimates, cross-checked against provider-reported
+      <code>input_tokens</code>. When the window fills, three tiers keep working:
+    </p>
+    <div class="tiers">
+      {
+        tiers.map((tier, index) => (
+          <article class="tier" data-reveal style={`--d: ${index * 120}ms`}>
+            <span class="tier-n">{tier.n}</span>
+            <h3>{tier.title}</h3>
+            <p class="muted">{tier.body}</p>
+          </article>
+        ))
+      }
+    </div>
+  </div>
+</section>

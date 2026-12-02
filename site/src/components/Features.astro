@@ -1,0 +1,21 @@
+---
+import { features } from '../data/site';
+---
+
+<section id="features" class="section">
+  <div class="container">
+    <p class="eyebrow" data-reveal>Features</p>
+    <h2 data-reveal>Everything a coding agent needs.<br />Nothing it does not.</h2>
+    <div class="grid">
+      {
+        features.map((feature, index) => (
+          <article class="card" data-reveal style={`--d: ${index * 90}ms`}>
+            <span class="tag">{feature.tag}</span>
+            <h3>{feature.title}</h3>
+            <p class="muted">{feature.body}</p>
+          </article>
+        ))
+      }
+    </div>
+  </div>
+</section>
