@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event as Input, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -119,6 +119,7 @@ pub(super) fn run(
                         }
                     }
                     Input::Paste(text) => state.paste(&text),
+                    Input::Mouse(mouse) => redraw = state.mouse_scroll(mouse.kind),
                     _ => {}
                 }
             }
@@ -148,6 +149,7 @@ impl TerminalMode {
             mode.output,
             EnterAlternateScreen,
             EnableBracketedPaste,
+            EnableMouseCapture,
             Hide
         )?;
         Ok(mode)
@@ -159,6 +161,7 @@ impl Drop for TerminalMode {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.output,
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
             Show
@@ -200,6 +203,20 @@ struct PendingApproval {
 }
 
 impl State {
+    fn mouse_scroll(&mut self, kind: MouseEventKind) -> bool {
+        if self.pending.is_some() || self.model_picker.is_some() || self.shortcuts_scroll.is_some()
+        {
+            return false;
+        }
+        let down = match kind {
+            MouseEventKind::ScrollUp => false,
+            MouseEventKind::ScrollDown => true,
+            _ => return false,
+        };
+        self.transcript.scroll(down, 3);
+        true
+    }
+
     fn update(&mut self, event: Event) {
         match event {
             Event::Text(chunk) => self.transcript.text(&chunk),
@@ -378,6 +395,10 @@ impl State {
         }
         let matches = self.matches();
         match key.code {
+            KeyCode::Up | KeyCode::Down if key.modifiers == KeyModifiers::ALT => {
+                self.draft
+                    .vertical(key.code == KeyCode::Down, self.draft_width.max(2));
+            }
             KeyCode::Up if !matches.is_empty() => {
                 self.menu_index = self.menu_index.saturating_sub(1)
             }
@@ -385,18 +406,15 @@ impl State {
                 self.menu_index = (self.menu_index + 1).min(matches.len() - 1)
             }
             KeyCode::Up | KeyCode::Down => {
-                let down = key.code == KeyCode::Down;
-                if !self.draft.vertical(down, self.draft_width.max(2)) {
-                    let replacement = if down {
-                        self.history.next()
-                    } else {
-                        self.history.previous(&self.draft.text)
-                    };
-                    if let Some(entry) = replacement {
-                        self.draft = Draft::new(entry);
-                        self.menu_index = 0;
-                        self.hide_menu = false;
-                    }
+                let replacement = if key.code == KeyCode::Down {
+                    self.history.next()
+                } else {
+                    self.history.previous(&self.draft.text)
+                };
+                if let Some(entry) = replacement {
+                    self.draft = Draft::new(entry);
+                    self.menu_index = 0;
+                    self.hide_menu = true;
                 }
             }
             KeyCode::Tab if !matches.is_empty() => {

@@ -199,11 +199,11 @@ All value flags (`-m`/`--model`, `--provider`, `--env-file`, `--approval`, `--se
 
 ### Full-screen TUI
 
-Run `rpi` in a terminal. Enter submits the prompt. Alt+Enter inserts a newline, and multiline paste stays in the draft until you send it. Type `/` to filter commands, use ↑/↓ to select one, and press Tab to complete it.
+Run `rpi` in a terminal. Enter submits the prompt. Alt+Enter inserts a newline, and multiline paste stays in the draft until you send it. ↑/↓ browse prompt history. Alt+↑ and Alt+↓ move between lines of the current draft. Type `/` to filter commands, use ↑/↓ to select one, and press Tab to complete it.
 
 Use `rpi --repl` for the line-based interface. When stdin or stdout is redirected, an invocation without a prompt uses the line-based interface automatically. `--tui` requires both streams to be connected to a terminal.
 
-F1 opens the keyboard shortcuts panel. Page Up and Page Down scroll the transcript. Ctrl+End follows live output again. F2 toggles details for the latest tool call above the bottom of the viewport. With `--approval ask`, the approval panel shows the tool arguments, warnings, and any diff. Use `y` to allow once, `a` to allow for the session when offered, `n` to deny, and Esc to cancel.
+F1 opens the shortcuts panel. The mouse wheel scrolls the transcript, even while editing a prompt. Page Up and Page Down scroll by page. Scrolling to the bottom or pressing Ctrl+End resumes following live output. F2 toggles details for the latest tool call above the bottom of the viewport. With `--approval ask`, the approval panel shows the tool arguments, warnings, and any diff. Use `y` to allow once, `a` to allow for the session when offered, `n` to deny, and Esc to cancel.
 
 Ctrl+C cancels an active turn and keeps its next-prompt draft. With an empty prompt, two presses within two seconds exit. Ctrl+D exits from an empty prompt. New conversations are saved after their first completed turn. `--resume` skips empty transcripts and `--session <ID>` opens a specific transcript.
 

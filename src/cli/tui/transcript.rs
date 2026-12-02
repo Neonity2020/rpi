@@ -242,11 +242,14 @@ impl Transcript {
     }
 
     pub fn page(&mut self, down: bool) {
-        let step = self.height.saturating_sub(1).max(1);
+        self.scroll(down, self.height.saturating_sub(1).max(1));
+    }
+
+    pub fn scroll(&mut self, down: bool, rows: usize) {
         self.anchor = Some(if down {
-            self.top.saturating_add(step)
+            self.top.saturating_add(rows)
         } else {
-            self.top.saturating_sub(step)
+            self.top.saturating_sub(rows)
         });
     }
 

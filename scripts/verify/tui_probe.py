@@ -68,6 +68,7 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
         expect(session, "Write a prompt or type /")
         expect(session, "F1 Keys")
         assert b"\x1b[?1049h" in session.out, "alternate screen was not enabled"
+        assert b"\x1b[?1006h" in session.out, "mouse capture was not enabled"
         session.send(b"/approval ask\r")
         expect(session, "approval mode set to ask")
         session.drain(0.25)
@@ -130,10 +131,27 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
         offset = len(session.text())
         force_redraw(session)
         expect(session, "window:", offset)
+
+        # Send SGR mouse wheel events over the composer in a short viewport.
+        size = fcntl.ioctl(session.master, termios.TIOCGWINSZ, bytes(8))
+        offset = len(session.text())
+        fcntl.ioctl(session.master, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 76, 0, 0))
+        expect(session, "/ Commands", offset)
+        offset = len(session.text())
+        session.send(b"\x1b[<64;10;9M")
+        expect(session, "Ctrl+End Live", offset)
+        offset = len(session.text())
+        session.send(b"\x1b[<65;10;9M")
+        expect(session, "/ Commands", offset)
+
+        verify_prompt_history(session)
+        fcntl.ioctl(session.master, termios.TIOCSWINSZ, size)
         session.drain(0.2)
+
         verify_model_picker(session, b"\r")
         session.send(b"/exit\r")
         expect_exit(session)
+        assert b"\x1b[?1006l" in session.out, "mouse capture was not disabled"
         assert b"\x1b[?1049l" in session.out, "alternate screen was not restored"
     finally:
         session.close()
@@ -150,6 +168,31 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
     finally:
         resumed.close()
     assert len(session_files(str(home))) == 2
+
+
+def verify_prompt_history(session: Session) -> None:
+    offset = len(session.text())
+    session.send(b"\x1b[200~zzzzzzz\nzzdraftold\x1b[201~")
+    expect(session, "zzdraftold", offset)
+
+    # Alt+Up moves to the first line, and Up still recalls history from there.
+    offset = len(session.text())
+    session.send(b"\x1b[1;3A!")
+    expect(session, "!", offset)
+    offset = len(session.text())
+    force_redraw(session)
+    expect(session, "› zzzzzzz!", offset)
+    for key, draft in [
+        (b"\x1b[A", "/context"),
+        (b"\x1b[A", "write outside"),
+        (b"\x1b[B", "/context"),
+        (b"\x1b[B", "zzdraftold"),
+    ]:
+        offset = len(session.text())
+        session.send(key)
+        expect(session, draft, offset)
+    session.send(b"\x03")
+    session.drain(0.2)
 
 
 def verify_model_picker(session: Session, enter: bytes) -> None:
