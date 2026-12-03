@@ -22,8 +22,8 @@ use crate::error::{Error, Result};
 
 pub use env::{config_file_path, home_dir, load_dotenv};
 pub use presets::{
-    PROVIDER_ANTHROPIC, PROVIDER_DEEPSEEK, PROVIDER_MIMO, PROVIDER_OPENAI, default_base_url,
-    default_model, suggested_models,
+    PROVIDER_ANTHROPIC, PROVIDER_DEEPSEEK, PROVIDER_MIMO, PROVIDER_MINIMAX, PROVIDER_OPENAI,
+    default_base_url, default_model, suggested_models,
 };
 
 /// Runtime configuration for one `rpi` process.
@@ -208,10 +208,11 @@ impl Config {
     pub fn validate(&mut self) -> Result<()> {
         self.provider = self.provider.trim().to_ascii_lowercase();
         match self.provider.as_str() {
-            PROVIDER_OPENAI | PROVIDER_ANTHROPIC | PROVIDER_MIMO | PROVIDER_DEEPSEEK => {}
+            PROVIDER_OPENAI | PROVIDER_ANTHROPIC | PROVIDER_MIMO | PROVIDER_DEEPSEEK
+            | PROVIDER_MINIMAX => {}
             other => {
                 return Err(Error::Config(format!(
-                    "unknown provider '{other}' (expected '{PROVIDER_OPENAI}', '{PROVIDER_ANTHROPIC}', '{PROVIDER_MIMO}' or '{PROVIDER_DEEPSEEK}')"
+                    "unknown provider '{other}' (expected '{PROVIDER_OPENAI}', '{PROVIDER_ANTHROPIC}', '{PROVIDER_MIMO}', '{PROVIDER_DEEPSEEK}' or '{PROVIDER_MINIMAX}')"
                 )));
             }
         }
@@ -376,6 +377,20 @@ mod tests {
     }
 
     #[test]
+    fn minimax_provider_gets_its_own_endpoint_and_default_model() {
+        let mut config = Config {
+            provider: "minimax".into(),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(
+            config.effective_base_url(),
+            "https://api.minimaxi.com/anthropic/v1"
+        );
+        assert_eq!(config.model, "MiniMax-M4");
+    }
+
+    #[test]
     fn explicit_model_survives_provider_defaults() {
         let mut config = Config {
             provider: "mimo".into(),
@@ -519,6 +534,8 @@ mod tests {
             "ANTHROPIC_API_KEY" => Some("sk-a".to_string()),
             "XIAOMI_TOKEN_PLAN_CN_API_KEY" => Some("tp-x".to_string()),
             "DEEPSEEK_API_KEY" => Some("sk-d".to_string()),
+            "MINIMAX_CN_API_KEY" => Some("sk-cp-cn".to_string()),
+            "MINIMAX_API_KEY" => Some("sk-cp-global".to_string()),
             _ => None,
         };
 
@@ -539,6 +556,21 @@ mod tests {
         deepseek.provider = "DeepSeek".to_string();
         deepseek.apply_provider_key_fallback_with(lookup);
         assert_eq!(deepseek.api_key.as_deref(), Some("sk-d"));
+
+        let mut minimax = Config::default();
+        minimax.apply_env_with(lookup).unwrap();
+        minimax.provider = "MiniMax".to_string();
+        minimax.apply_provider_key_fallback_with(lookup);
+        assert_eq!(minimax.api_key.as_deref(), Some("sk-cp-cn"));
+
+        let mut minimax_fallback = Config {
+            provider: "minimax".to_string(),
+            ..Config::default()
+        };
+        minimax_fallback.apply_provider_key_fallback_with(|key| {
+            (key == "MINIMAX_API_KEY").then(|| "sk-cp-global".to_string())
+        });
+        assert_eq!(minimax_fallback.api_key.as_deref(), Some("sk-cp-global"));
     }
 
     #[test]

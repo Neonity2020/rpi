@@ -17,7 +17,7 @@ use super::{
     ChatRequest, Provider, StreamEvent, StreamOutcome, content_text, emit, http_agent,
     http_status_error, parse_retry_after, parse_tool_input, stream_io_error, transport_error,
 };
-use crate::config::Config;
+use crate::config::{Config, PROVIDER_MINIMAX};
 use crate::error::{Error, Result};
 use crate::model::{ContentBlock, Message, Role, Usage};
 
@@ -25,6 +25,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Anthropic Messages provider.
 pub struct AnthropicProvider {
+    provider_name: String,
     url: String,
     api_key: Option<String>,
     agent: ureq::Agent,
@@ -46,6 +47,7 @@ impl AnthropicProvider {
     pub fn new(config: &Config) -> Result<Self> {
         let base = config.effective_base_url();
         Ok(AnthropicProvider {
+            provider_name: config.provider.clone(),
             url: format!("{base}/messages"),
             api_key: config.api_key.clone(),
             agent: http_agent(config)?,
@@ -55,13 +57,18 @@ impl AnthropicProvider {
     fn request_body(&self, request: &ChatRequest<'_>) -> Value {
         let mut messages = messages_payload(request.messages);
         mark_last_user_cache_breakpoint(&mut messages);
+        // Anthropic caps temperature at 1.0; MiniMax requires strictly positive (0.0, 1.0].
+        let temperature = if self.provider_name == PROVIDER_MINIMAX {
+            request.temperature.clamp(0.01, 1.0)
+        } else {
+            request.temperature.min(1.0)
+        };
         let mut body = json!({
             "model": request.model,
             "max_tokens": request.max_tokens,
             "messages": messages,
             "stream": true,
-            // Anthropic caps temperature at 1.0.
-            "temperature": request.temperature.min(1.0),
+            "temperature": temperature,
         });
         if !request.system.is_empty() {
             body["system"] = json!([{
@@ -408,7 +415,7 @@ impl AnthropicProvider {
 
 impl Provider for AnthropicProvider {
     fn name(&self) -> &str {
-        "anthropic"
+        &self.provider_name
     }
 
     fn stream(
@@ -620,6 +627,7 @@ mod tests {
     #[test]
     fn stream_assembles_text_and_tool_use() {
         let provider = AnthropicProvider {
+            provider_name: "anthropic".to_string(),
             url: String::new(),
             api_key: None,
             agent: crate::provider::offline_agent(),
@@ -661,6 +669,7 @@ mod tests {
     #[test]
     fn provider_error_events_are_surfaced() {
         let provider = AnthropicProvider {
+            provider_name: "anthropic".to_string(),
             url: String::new(),
             api_key: None,
             agent: crate::provider::offline_agent(),
@@ -678,6 +687,7 @@ mod tests {
     #[test]
     fn duplicate_content_block_start_preserves_accumulated_text() {
         let provider = AnthropicProvider {
+            provider_name: "anthropic".to_string(),
             url: String::new(),
             api_key: None,
             agent: crate::provider::offline_agent(),
@@ -701,6 +711,7 @@ mod tests {
     #[test]
     fn stream_uses_inline_tool_input_when_no_json_deltas() {
         let provider = AnthropicProvider {
+            provider_name: "anthropic".to_string(),
             url: String::new(),
             api_key: None,
             agent: crate::provider::offline_agent(),
@@ -728,6 +739,7 @@ mod tests {
     #[test]
     fn consume_full_parses_text_thinking_and_tool_use() {
         let provider = AnthropicProvider {
+            provider_name: "anthropic".to_string(),
             url: String::new(),
             api_key: None,
             agent: crate::provider::offline_agent(),
@@ -763,5 +775,32 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, StreamEvent::Text(t) if t == "reading"))
         );
+    }
+
+    #[test]
+    fn minimax_provider_reports_minimax_name_and_clamps_zero_temperature() {
+        let mut config = Config {
+            provider: "minimax".into(),
+            proxy: Some(String::new()),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        let provider = AnthropicProvider::new(&config).unwrap();
+        assert_eq!(provider.name(), "minimax");
+        assert_eq!(
+            provider.url,
+            "https://api.minimaxi.com/anthropic/v1/messages"
+        );
+
+        let messages = [Message::user("hi")];
+        let body = provider.request_body(&ChatRequest {
+            model: &config.model,
+            system: "sys",
+            messages: &messages,
+            tools: &[],
+            max_tokens: 1024,
+            temperature: 0.0,
+        });
+        assert_eq!(body["temperature"], json!(0.01));
     }
 }

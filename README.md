@@ -107,6 +107,17 @@ RPI_API_KEY=sk-...
 
 `deepseek` uses `https://api.deepseek.com/v1` and defaults to `deepseek-flash` over the OpenAI-compatible protocol. Reasoning output streams as thinking text. `DEEPSEEK_API_KEY` is also accepted as a key fallback.
 
+**MiniMax Token Plan / Coding Plan (China cluster)**:
+
+```ini
+# .env
+RPI_PROVIDER=minimax
+RPI_API_KEY=sk-cp-...              # Token Plan / Coding Plan subscription key
+# RPI_MODEL=MiniMax-M3.1-Flash     # optional: defaults to MiniMax-M4 (also supports MiniMax-M2.7)
+```
+
+`minimax` resolves to `https://api.minimaxi.com/anthropic/v1` and `MiniMax-M4` over the Anthropic Messages protocol (with prompt caching and native thinking blocks). `MINIMAX_CN_API_KEY` and `MINIMAX_API_KEY` are also accepted as key fallbacks.
+
 **Local models (Ollama / LM Studio)**:
 
 ```bash
@@ -136,7 +147,7 @@ Partial configs are merged over built-in defaults at `~/.rpi/config.json` (or `$
 
 | Variable | Description |
 |---|---|
-| `RPI_PROVIDER` | `openai` (any OpenAI-compatible API), `anthropic`, `mimo`, or `deepseek` |
+| `RPI_PROVIDER` | `openai` (any OpenAI-compatible API), `anthropic`, `mimo`, `deepseek`, or `minimax` |
 | `RPI_MODEL` | Model identifier passed verbatim to the provider |
 | `RPI_BASE_URL` | API root **including** the version segment (e.g. `http://localhost:11434/v1`) |
 | `RPI_API_KEY` | API key for the active provider |

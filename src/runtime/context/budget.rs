@@ -8,8 +8,13 @@ pub fn default_context_window(provider: &str, model: &str) -> u64 {
     let provider = provider.trim().to_ascii_lowercase();
     let model = model.trim().to_ascii_lowercase();
 
-    if provider == "mimo"
+    if model.starts_with("minimax-m2") {
+        204_800
+    } else if provider == "mimo"
+        || provider == "minimax"
         || model.contains("mimo-v2.6")
+        || model.starts_with("minimax-m3")
+        || model.starts_with("minimax-m4")
         || model.starts_with("gpt-4.1")
         || model.starts_with("gemini-")
     {

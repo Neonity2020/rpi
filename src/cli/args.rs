@@ -188,7 +188,7 @@ OPTIONS:
         --tui                  explicitly require the full-screen interface
         --repl                 use the line-based interactive interface
     -m, --model <MODEL>        model id (overrides config/env)
-        --provider <NAME>      openai | anthropic | mimo | deepseek
+        --provider <NAME>      openai | anthropic | mimo | deepseek | minimax
         --env-file <PATH>      load variables from this file instead of ./.env
         --approval <MODE>      auto | ask | read-only (default auto)
         --read-only            alias for --approval read-only
@@ -200,8 +200,8 @@ OPTIONS:
     -V, --version              print the version
 
 CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
-    RPI_PROVIDER          openai | anthropic | mimo | deepseek
-                          (mimo = Xiaomi MiMo Token Plan, China cluster)
+    RPI_PROVIDER          openai | anthropic | mimo | deepseek | minimax
+                          (mimo = Xiaomi MiMo Token Plan, minimax = MiniMax Token Plan, China cluster)
     RPI_MODEL             model id
     RPI_BASE_URL          API root including the version, e.g. http://localhost:11434/v1
     RPI_API_KEY           key for the configured provider
@@ -220,7 +220,8 @@ CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
     RPI_CONFIG            alternate config file path
 
     Fallback keys: OPENAI_API_KEY (openai), ANTHROPIC_API_KEY (anthropic),
-    XIAOMI_TOKEN_PLAN_CN_API_KEY or MIMO_API_KEY (mimo), DEEPSEEK_API_KEY (deepseek).
+    XIAOMI_TOKEN_PLAN_CN_API_KEY or MIMO_API_KEY (mimo), DEEPSEEK_API_KEY (deepseek),
+    MINIMAX_CN_API_KEY or MINIMAX_API_KEY (minimax).
 
 DOTENV:
     rpi reads the nearest .env walking up from the working directory, then

@@ -30,6 +30,12 @@ mod tests {
     #[test]
     fn default_context_windows_match_providers_and_models() {
         assert_eq!(default_context_window("mimo", "mimo-v2.6-pro"), 1_000_000);
+        assert_eq!(default_context_window("minimax", "MiniMax-M4"), 1_000_000);
+        assert_eq!(
+            default_context_window("minimax", "MiniMax-M3.1-Flash"),
+            1_000_000
+        );
+        assert_eq!(default_context_window("minimax", "MiniMax-M2.7"), 204_800);
         assert_eq!(default_context_window("openai", "gpt-4.1-mini"), 1_000_000);
         assert_eq!(
             default_context_window("anthropic", "claude-sonnet-4-5"),

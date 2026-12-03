@@ -308,6 +308,18 @@ fn model_picker_offers_mimo_and_deepseek_models() {
         models.contains(&"deepseek deepseek-flash".to_string()),
         "{models:?}"
     );
+    assert!(
+        models.contains(&"minimax MiniMax-M4".to_string()),
+        "{models:?}"
+    );
+    assert!(
+        models.contains(&"minimax MiniMax-M3.1-Flash".to_string()),
+        "{models:?}"
+    );
+    assert!(
+        models.contains(&"minimax MiniMax-M2.7".to_string()),
+        "{models:?}"
+    );
 }
 
 #[test]

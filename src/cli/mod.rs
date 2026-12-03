@@ -73,6 +73,7 @@ pub fn run() -> Result<()> {
             config::PROVIDER_ANTHROPIC => "RPI_API_KEY or ANTHROPIC_API_KEY",
             config::PROVIDER_MIMO => "RPI_API_KEY, XIAOMI_TOKEN_PLAN_CN_API_KEY, or MIMO_API_KEY",
             config::PROVIDER_DEEPSEEK => "RPI_API_KEY or DEEPSEEK_API_KEY",
+            config::PROVIDER_MINIMAX => "RPI_API_KEY, MINIMAX_CN_API_KEY, or MINIMAX_API_KEY",
             _ => "RPI_API_KEY or OPENAI_API_KEY",
         };
         eprintln!(
