@@ -203,7 +203,7 @@ Run `rpi` in a terminal. Enter submits the prompt. Alt+Enter inserts a newline, 
 
 Use `rpi --repl` for the line-based interface. When stdin or stdout is redirected, an invocation without a prompt uses the line-based interface automatically. `--tui` requires both streams to be connected to a terminal.
 
-F1 opens the shortcuts panel. The mouse wheel scrolls the transcript, even while editing a prompt. Page Up and Page Down scroll by page. Scrolling to the bottom or pressing Ctrl+End resumes following live output. F2 toggles details for the latest tool call above the bottom of the viewport. With `--approval ask`, the approval panel shows the tool arguments, warnings, and any diff. Use `y` to allow once, `a` to allow for the session when offered, `n` to deny, and Esc to cancel.
+F1 opens the shortcuts panel. The mouse wheel scrolls the transcript, even while editing a prompt. Page Up and Page Down scroll by page. Scrolling to the bottom or pressing Ctrl+End resumes following live output. Tool calls render as compact Codex-style folded blocks (`+ N lines (^t to expand)`); press Ctrl+T or F2 to expand or collapse tool output across the transcript. With `--approval ask`, the approval panel shows the tool arguments, warnings, and any diff. Use `y` to allow once, `a` to allow for the session when offered, `n` to deny, and Esc to cancel.
 
 Esc or Ctrl+C cancels an active turn and keeps its next-prompt draft. Esc closes an open panel first. With an empty prompt, two Ctrl+C presses within two seconds exit. Ctrl+D exits from an empty prompt. New conversations are saved after their first completed turn. `--resume` skips empty transcripts and `--session <ID>` opens a specific transcript.
 

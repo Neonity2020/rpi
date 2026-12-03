@@ -222,7 +222,7 @@ impl State {
             Event::Text(chunk) => self.transcript.text(&chunk),
             Event::Thinking(chunk) => self.transcript.thinking(&chunk),
             Event::AssistantEnd => self.transcript.end_reply(),
-            Event::ToolStart { name, arguments } => self.transcript.tool_start(&name, &arguments),
+            Event::ToolStart { name, input } => self.transcript.tool_start(&name, &input),
             Event::ToolResult { outcome, elapsed } => self
                 .transcript
                 .tool_result(&outcome, &format_duration(elapsed)),
@@ -433,7 +433,8 @@ impl State {
             KeyCode::PageDown => self.transcript.page(true),
             KeyCode::End if control => self.transcript.follow(),
             KeyCode::F(1) => self.shortcuts_scroll = Some(0),
-            KeyCode::F(2) => self.transcript.toggle_tool(),
+            KeyCode::Char('t') if control => self.transcript.toggle_tools(),
+            KeyCode::F(2) => self.transcript.toggle_tools(),
             KeyCode::Enter
                 if control
                     || key

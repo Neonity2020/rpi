@@ -229,19 +229,19 @@ fn footer(frame: &mut Frame<'_>, area: Rect, state: &State, has_menu: bool) {
     status.push(Span::styled(phase, phase_style));
     frame.render_widget(Line::from(status), row(area, area.height - 2));
 
+    let tool_hint = if state.transcript.tools_expanded() {
+        "Ctrl+T Collapse tools"
+    } else {
+        "Ctrl+T Expand tools"
+    };
     let hints: &[&str] = if state.transcript.is_scrolled() {
-        &["Ctrl+End Live", "PgUp/PgDn Scroll", "F1 Keys"]
+        &["Ctrl+End Live", "PgUp/PgDn Scroll", tool_hint, "F1 Keys"]
     } else if has_menu {
         &["↑/↓ Select", "Tab Complete", "Esc Close", "F1 Keys"]
     } else if state.busy {
-        &["Esc Cancel", "F1 Keys", "F2 Tool details"]
+        &["Esc Cancel", "F1 Keys", tool_hint]
     } else {
-        &[
-            "F1 Keys",
-            "/ Commands",
-            "F2 Tool details",
-            "PgUp/PgDn Scroll",
-        ]
+        &["F1 Keys", "/ Commands", tool_hint, "PgUp/PgDn Scroll"]
     };
     let mut hint = String::new();
     for item in hints {
@@ -280,7 +280,7 @@ fn shortcuts(frame: &mut Frame<'_>, area: Rect, scroll: &mut usize, accent: Styl
         ("Mouse wheel", "Scroll transcript"),
         ("PgUp / PgDn", "Scroll transcript by page"),
         ("Ctrl+End", "Follow live output"),
-        ("F2", "Toggle latest tool details"),
+        ("Ctrl+T / F2", "Expand or collapse tool output"),
         ("Esc", "Cancel turn or close panel"),
         ("Ctrl+C", "Cancel turn or clear draft"),
         ("Ctrl+D", "Exit from an empty draft"),

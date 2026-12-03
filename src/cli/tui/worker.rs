@@ -12,7 +12,7 @@ use crate::cli::repl::commands::{ReplConfig, command};
 use crate::config::Config;
 use crate::model::Message;
 use crate::tools::ToolOutcome;
-use crate::ui::{Ui, preview_args};
+use crate::ui::Ui;
 
 pub(super) struct Job {
     pub text: String,
@@ -25,7 +25,7 @@ pub(super) enum Event {
     AssistantEnd,
     ToolStart {
         name: String,
-        arguments: String,
+        input: Value,
     },
     ToolResult {
         outcome: ToolOutcome,
@@ -178,7 +178,7 @@ impl Ui for EventUi {
         self.arguments = input.clone();
         self.send(Event::ToolStart {
             name: name.to_owned(),
-            arguments: preview_args(input),
+            input: input.clone(),
         });
     }
 
