@@ -234,7 +234,7 @@ fn footer(frame: &mut Frame<'_>, area: Rect, state: &State, has_menu: bool) {
     } else if has_menu {
         &["↑/↓ Select", "Tab Complete", "Esc Close", "F1 Keys"]
     } else if state.busy {
-        &["Ctrl+C Cancel", "F1 Keys", "F2 Tool details"]
+        &["Esc Cancel", "F1 Keys", "F2 Tool details"]
     } else {
         &[
             "F1 Keys",
@@ -281,6 +281,7 @@ fn shortcuts(frame: &mut Frame<'_>, area: Rect, scroll: &mut usize, accent: Styl
         ("PgUp / PgDn", "Scroll transcript by page"),
         ("Ctrl+End", "Follow live output"),
         ("F2", "Toggle latest tool details"),
+        ("Esc", "Cancel turn or close panel"),
         ("Ctrl+C", "Cancel turn or clear draft"),
         ("Ctrl+D", "Exit from an empty draft"),
     ];

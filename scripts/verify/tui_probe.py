@@ -74,7 +74,7 @@ def verify(binary: str, work: Path, home: Path, base_url: str) -> None:
         session.drain(0.25)
         session.send(b"read hello.txt\r")
         expect(session, "Working")
-        session.send(b"\x03")
+        session.send(b"\x1b")
         expect(session, "interrupted; turn rolled back")
         assert not session_files(str(home)), "a cancelled first turn created a transcript"
 

@@ -390,6 +390,11 @@ impl State {
             }
             return Ok(true);
         }
+        if self.busy && key.code == KeyCode::Esc {
+            self.cancelling = true;
+            cancel.cancel();
+            return Ok(true);
+        }
         if control && key.code == KeyCode::Char('d') && self.draft.text.is_empty() {
             return Ok(false);
         }
