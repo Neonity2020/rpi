@@ -127,21 +127,32 @@ pub fn run() -> Result<()> {
         );
     }
 
-    if cli.output_format.as_deref() == Some("json") {
-        struct SilentUi;
-        impl Ui for SilentUi {}
-        let mut silent_ui = SilentUi;
-        let snapshot = agent.messages().len();
-        let report = agent.run_turn(&prompt, &mut silent_ui)?;
-        let session = match existing_session {
-            Some(session) => session,
-            None => Session::create(&cwd, &config.model)?,
-        };
-        if report.compacted {
-            session.append_compaction(agent.messages())?;
-        } else {
-            session.append_all(&agent.messages()[snapshot..])?;
-        }
+    let mut plain_ui = PlainUi::new(style);
+    struct SilentUi;
+    impl Ui for SilentUi {}
+    let json_output = cli.output_format.as_deref() == Some("json");
+    let mut silent_ui = SilentUi;
+    let ui: &mut dyn Ui = if json_output {
+        &mut silent_ui
+    } else {
+        &mut plain_ui
+    };
+    let snapshot = agent.messages().len();
+    let result = agent.run_turn(&prompt, ui);
+    if result.is_err() && !agent.failed_turn_recorded() {
+        return result.map(|_| ());
+    }
+    let session = match existing_session {
+        Some(session) => session,
+        None => Session::create(&cwd, &config.model)?,
+    };
+    if result.as_ref().map_or(true, |report| report.compacted) {
+        session.append_compaction(agent.messages())?;
+    } else {
+        session.append_all(&agent.messages()[snapshot..])?;
+    }
+    let report = result?;
+    if json_output {
         let payload = serde_json::json!({
             "session_id": session.id,
             "provider": config.provider,
@@ -156,18 +167,6 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
-    let mut plain_ui = PlainUi::new(style);
-    let snapshot = agent.messages().len();
-    let report = agent.run_turn(&prompt, &mut plain_ui)?;
-    let session = match existing_session {
-        Some(session) => session,
-        None => Session::create(&cwd, &config.model)?,
-    };
-    if report.compacted {
-        session.append_compaction(agent.messages())?;
-    } else {
-        session.append_all(&agent.messages()[snapshot..])?;
-    }
     if report.text.trim().is_empty() {
         plain_ui.on_notice("(model returned no text)");
     }

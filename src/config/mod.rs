@@ -80,7 +80,7 @@ impl Default for Config {
             context_window: None,
             auto_compact: true,
             load_conventions: true,
-            approval: ApprovalMode::Auto,
+            approval: ApprovalMode::default(),
             max_retries: 2,
             max_steps: 32,
         }
@@ -349,6 +349,7 @@ mod tests {
         config.validate().unwrap();
         assert_eq!(config.effective_base_url(), "https://api.openai.com/v1");
         assert_eq!(config.model, "gpt-4o-mini");
+        assert_eq!(config.approval, ApprovalMode::Ask);
     }
 
     #[test]

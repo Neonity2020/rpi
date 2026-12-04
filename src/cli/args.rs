@@ -190,7 +190,7 @@ OPTIONS:
     -m, --model <MODEL>        model id (overrides config/env)
         --provider <NAME>      openai | anthropic | mimo | deepseek | minimax
         --env-file <PATH>      load variables from this file instead of ./.env
-        --approval <MODE>      auto | ask | read-only (default auto)
+        --approval <MODE>      auto | ask | read-only (default ask)
         --read-only            alias for --approval read-only
         --yes                  alias for --approval auto
         --no-conventions       skip loading AGENTS.md / .rpi/rules.md / CLAUDE.md
@@ -210,7 +210,7 @@ CONFIGURATION (precedence: flags > env/.env > ~/.rpi/config.json > defaults):
     RPI_TIMEOUT_SECS      HTTP read timeout, default 300
     RPI_MAX_RETRIES       retries on transient 429/5xx/network errors, default 2
     RPI_MAX_STEPS         max provider round-trips per turn (1..=200), default 32
-    RPI_APPROVAL          auto | ask | read-only, default auto
+    RPI_APPROVAL          auto | ask | read-only, default ask
     RPI_CONTEXT_WINDOW    override model context window size (alias: RPI_CONTEXT_TOKENS)
     RPI_AUTO_COMPACT      true/false, default true
     RPI_LOAD_CONVENTIONS  true/false, default true

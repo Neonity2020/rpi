@@ -52,6 +52,7 @@ struct RpcRuntime {
     session: Mutex<Option<Arc<Mutex<RpcSession>>>>,
     session_id: Mutex<Option<String>>,
     active_turn: Mutex<Option<ActiveTurn>>,
+    provider_busy: Arc<AtomicBool>,
     approvals: Mutex<HashMap<String, Sender<ApprovalDecision>>>,
     output: Mutex<std::io::Stdout>,
     next_approval: AtomicU64,
@@ -201,6 +202,7 @@ pub fn run(config: Config, cwd: &Path) -> Result<()> {
         session: Mutex::new(None),
         session_id: Mutex::new(None),
         active_turn: Mutex::new(None),
+        provider_busy: Arc::default(),
         approvals: Mutex::new(HashMap::new()),
         output: Mutex::new(std::io::stdout()),
         next_approval: AtomicU64::new(1),
@@ -389,6 +391,7 @@ fn start_session(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<
         settings,
         ToolContext::new(&runtime.cwd, agent_config.allow_shell),
     );
+    agent.set_provider_busy(Arc::clone(&runtime.provider_busy));
     agent.set_messages(messages.clone());
     let message_count = messages.len();
     let response_provider = agent_config.provider.clone();
@@ -733,8 +736,10 @@ fn start_turn(runtime: &Arc<RpcRuntime>, id: Value, params: Value) -> Result<()>
                 session.agent.set_model(model);
                 session.agent.set_context_window(window);
             }
-            if let Ok(report) = &result
-                && let Err(error) = session.persist(report.compacted)
+            let recorded = session.agent.failed_turn_recorded();
+            let checkpoint = result.as_ref().map_or(recorded, |report| report.compacted);
+            if (result.is_ok() || recorded)
+                && let Err(error) = session.persist(checkpoint)
             {
                 ui.on_notice(&format!("warning: session not saved: {error}"));
             }

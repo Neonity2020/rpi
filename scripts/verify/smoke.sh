@@ -161,6 +161,14 @@ run --read-only -p "read hello.txt" >/dev/null 2>/dev/null
 check_last_request '{t["function"]["name"] for t in payload.get("tools", [])}.isdisjoint({"write", "edit", "bash"}) and "read" in {t["function"]["name"] for t in payload.get("tools", [])}'
 echo "ok"
 
+echo "== one-shot writes require explicit approval opt-in =="
+run -p "write hello.txt" >/dev/null 2>"$tmp/approval.txt"
+grep -q "interactive confirmation unavailable" "$tmp/approval.txt"
+[[ "$(cat "$tmp/work/hello.txt")" == "hello from the fixture file" ]]
+run --yes -p "write hello.txt" >/dev/null 2>"$tmp/approved.txt"
+[[ "$(cat "$tmp/work/hello.txt")" == "approved" ]]
+echo "ok"
+
 echo "== redirected input keeps the line-based interface =="
 answer=$(run </dev/null)
 grep -q 'type /help for commands' <<<"$answer"
